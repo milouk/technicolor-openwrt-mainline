@@ -1,0 +1,10 @@
+# build output
+/out/
+*.o
+*.ko
+*.mod*
+# vendor firmware blobs (not ours to ship — see board-files/lib/firmware/README.md)
+*.bin
+# editor / OS cruft
+.DS_Store
+*.swp
