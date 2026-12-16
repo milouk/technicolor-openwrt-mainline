@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Technicolor TG788vac v3 (board "VANT-Z"), BCM63381B0, 128 MiB DDR,
+ * 128 MiB NAND (brcmnand v7.0, BCH-4 / 16 B spare per 512 B).
+ *
+ * Booted from RAM by kexec from the stock 3.4.11-rt19 kernel (secure boot
+ * is locked), initramfs only. Both threads, LAN switch, USB host, PCIe +
+ * BCM43217, NAND (read-only), LEDs, buttons, SLIC and DSL PHY are described
+ * here; docs/README.md#tg788-hardware-status has the per-block proof.
+ */
+
+#include "bcm63381.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "Technicolor TG788vac v3";
+	compatible = "technicolor,tg788vac-v3", "brcm,bcm63381";
+
+	aliases {
+		watchdog0 = &wdt;
+		led-boot = &led_power_green;
+		led-failsafe = &led_power_red;
+		led-running = &led_power_green;
+		led-upgrade = &led_upgrade;
+	};
+
+	/*
+	 * From the stock driver (technicolor_button.ko, VANT-Z table, see
+	 *): reset = GPIO 20 (BTN_0), wlan_eco =
+	 * GPIO 34 (BTN_1, stock Wi-Fi on/off), wps = GPIO 21 (BTN_4); all
+	 * active-low with pull-ups (read 1 when released).
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <20>;
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio1 2 GPIO_ACTIVE_LOW>;	/* GPIO34 */
+			linux,code = <KEY_RFKILL>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * CPU at 800 MHz instead of the 600 MHz strap: patch 209 sets SYSPLL
+	 * channel 0 to /3 at boot and reads the clock back for the CP0 timer.
+	 * Verified with dual-thread load (63 degC peak); delete to run stock.
+	 */
+	cpus {
+		brcm,cpu-frequency = <800000000>;
+	};
+
+	leds-gpio {
+		compatible = "gpio-leds";
+
+		led-voip {
+			gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;	/* GPIO37 */
+			color = <LED_COLOR_ID_GREEN>;
+			function = "voip";
+		};
+
+		led-iptv {
+			gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;	/* GPIO42 */
+			color = <LED_COLOR_ID_GREEN>;
+			function = "iptv";
+		};
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,115200 earlycon";	/* the rest is CONFIG_CMDLINE */
+		/* kexec_tch (tp1_release=1) parks CPU1 here: inside the no-map
+		 * DSL PHY page (CPU1 has left it before the xDSL driver loads),
+		 * see patch 203 */
+		brcm,tp1-park = <0x011e0000>;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x08000000>;
+	};
+
+	/*
+	 * Stock /proc/iomem:
+	 *   00002000-010cdfff : System RAM
+	 *   01200000-07fdffff : System RAM
+	 * The stock kernel keeps 0x010ce000-0x011fffff for the VDSL PHY
+	 * SDRAM image (same window as the BCM63168: "Reserving DSL memory
+	 * 010CE000-011FFFFF") and the top 128 KiB for the bootloader
+	 * "prozone" (stock cmdline platform.prozone_addr=0xa7fe0000,
+	 *). After a kexec the PHY may
+	 * still be running and DMA into its window, so both are kept out of
+	 * the page allocator.
+	 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * Stock VDSL-PHY window 0x010ce000-0x011fffff. The PHY may still DMA here
+		 * after a kexec, and the window also holds the kexec_tch TP1 park page and
+		 * the KXDB breadcrumb word at 0x011f0000 (patch 205), so it is all no-map.
+		 * NOTE: the CFE memory test stamps 16 bytes at every 16 KiB boundary below
+		 * 0x07fe0000 on every boot, so nothing here survives a reset.
+		 */
+		/*
+		 * The whole 2 MiB PHY page 0x01000000-0x011fffff: the open xDSL
+		 * driver needs a 2 MiB-aligned page (the PHY derives its TLB window
+		 * from sdram_base & 0x1fe00000) and zeroes it before loading the
+		 * PHY image at +0xce000. The kernel is linked above it (patch 207).
+		 */
+		dsl_phy_page: dsl-phy-page@1000000 {
+			reg = <0x01000000 0x00200000>;	/* 0x01000000-0x01200000 */
+			no-map;
+		};
+
+		/*
+		 * Technicolor prozone (top 128 KiB: bootloader<->OS channel; CRC'd master
+		 * table at 0x07fe0000, boot counters at 0x07ffffc0 - never touch). The CFE
+		 * memory test stops at 0x07fe0000, and neither CFE nor stock ever writes
+		 * the free pool 0x07fe2000-0x07ff773f, so a black box there survives the
+		 * watchdog warm reset and is read back from stock with tools/rdreg.
+		 */
+		prozone-lo@7fe0000 {
+			reg = <0x07fe0000 0x00004000>;
+			no-map;
+		};
+
+		ramoops@7fe4000 {
+			compatible = "ramoops";
+			reg = <0x07fe4000 0x00010000>;	/* 64 KiB */
+			record-size  = <0x00002000>;	/* 4 x 8 KiB dmesg records */
+			console-size = <0x00008000>;	/* 32 KiB console ring @0x07fec000 */
+			mem-type = <1>;			/* uncached: nothing lost at reset */
+			no-map;
+		};
+
+		bbox@7ff4000 {
+			reg = <0x07ff4000 0x00001000>;	/* udplog flight recorder */
+			no-map;
+		};
+
+		prozone-hi@7ff5000 {
+			reg = <0x07ff5000 0x0000b000>;
+			no-map;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * LAN: stock boardparms of VANT-Z (via its "VANT-2" template, decoded from
+ * the stock 3.4 kernel in bank_2): integrated switch in MMAP mode, port
+ * map 0x0f, ports 0-3 = internal EPHYs at MDIO address 1-4. The front
+ * panel order of lan1..lan4 is not verified.
+ *
+ * MAC: locally administered placeholder (the real one is in eripv2, NAND
+ * stays off for now).
+ */
+&ethernet {
+	status = "okay";
+
+	/*
+	 * NO power-domains (2026-11-20). The PMB SWITCH domain power-on used to
+	 * fail (bcm63xx_pmb.h byte-swapped every PMB command on big-endian MIPS,
+	 * fixed by patch 133), which deferred this device forever. Stock leaves
+	 * the switch powered across the kexec, and pd_ignore_unused keeps genpd
+	 * from turning it off, so no reference is needed.
+	 */
+
+	/* factory base MAC from the eripv2 RIP partition */
+	nvmem-cells = <&macaddr_eripv2 0>;
+	nvmem-cell-names = "mac-address";
+};
+
+&mdio {
+	status = "okay";
+};
+
+&mdio_int {
+	phy1: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <1>;
+	};
+
+	phy2: ethernet-phy@2 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <2>;
+	};
+
+	phy3: ethernet-phy@3 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <3>;
+	};
+
+	phy4: ethernet-phy@4 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <4>;
+	};
+};
+
+&switch0 {
+	status = "okay";
+
+	/* DEBUG: see &ethernet — clean PMB SWITCH-domain reset before probe. */
+	/*
+	 * NO power-domains here (2026-11-20). With the PMB SWITCH domain attached, the
+	 * driver core's genpd power-on (and patch 134's power-cycle) failed, so the
+	 * device was deferred "(reason unknown)" before probe and only came up much
+	 * later, if ever (black-box log). Stock leaves the switch powered across the
+	 * kexec; pd_ignore_unused (CONFIG_CMDLINE) keeps genpd from powering it off.
+	 */
+
+	ports {
+		port@0 {
+			reg = <0>;
+			label = "lan1";
+
+			phy-handle = <&phy1>;
+			phy-mode = "mii";
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan2";
+
+			phy-handle = <&phy2>;
+			phy-mode = "mii";
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan3";
+
+			phy-handle = <&phy3>;
+			phy-mode = "mii";
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan4";
+
+			phy-handle = <&phy4>;
+			phy-mode = "mii";
+		};
+	};
+};
+
+&nflash {
+	/*
+	 * ECC settings match the stock controller (live ACC_CONTROL 0xc3040010
+	 * / CONFIG 0x25152300: BCH-4 over 512 B with 16 B spare), so reads
+	 * return the same data as the backup. No nand-on-flash-bbt on purpose
+	 * (it writes a BBT when none is found). Every partition is read-only
+	 * except stock_modoverlay, where mainline keeps its settings file.
+	 *
+	 * The NAND's #WP does not follow the controller (status stays 0xc0
+	 * "writable" with #WP asserted), so don't toggle it on every program.
+	 */
+	brcm,wp-not-connected;
+	status = "okay";
+
+	nandcs@0 {
+		compatible = "brcm,nandcs";
+		reg = <0>;
+		nand-ecc-step-size = <512>;
+		nand-ecc-strength = <4>;
+		brcm,nand-oob-sector-size = <16>;
+		/*
+		 * Stock jffs2 keeps 8-byte cleanmarkers in spare bytes 1-8 and
+		 * the BCH code covers them: program pages the way the stock
+		 * kernel does (patch 150), or a write into its overlay leaves
+		 * uncorrectable sectors (seen 2026-11-21).
+		 */
+		brcm,nand-preserve-spare;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * The whole chip, read-only. Stock layout (located by
+			 * matching the stock mtd dumps in mtd0): 0x0 boot,
+			 * 0x20000 eripv2, 0x40000 rawstorage, 0x80000
+			 * rootfs_data (jffs2, stock /overlay), 0x2000000 bank_1
+			 * (jffs2, stock /modoverlay), 0x4b00000 bank_2 (active
+			 * firmware), 0x7600000-0x7d00000 Technicolor bad-block
+			 * replacement pool, 0x7d00000 tBBT, 0x7e00000 data.
+			 */
+			partition@0 {
+				label = "nand-full";
+				reg = <0x00000000 0x08000000>;
+				read-only;
+			};
+
+			/*
+			 * Technicolor RIP (factory data), located by matching the
+			 * stock mtd5 dump: base MAC at +0x2a76, Wi-Fi MAC (base + 1)
+			 * at +0x2a80, both plain text.
+			 */
+			partition@20000 {
+				label = "eripv2";
+				reg = <0x00020000 0x00020000>;
+				read-only;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					macaddr_eripv2: macaddr@2a76 {
+						compatible = "mac-base";
+						reg = <0x2a76 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+
+			/* stock jffs2: rootfs_data (stock /overlay), read-only */
+			partition@80000 {
+				label = "stock_data";
+				reg = <0x00080000 0x01f80000>;
+				read-only;
+			};
+
+			/*
+			 * Stock /modoverlay jffs2 (the former bank_1, also holding
+			 * the auto-kexec files). Writable for ONE purpose: the
+			 * persistent-settings tarball in its own mainline-cfg/
+			 * directory (/usr/sbin/mainline-config: short-lived zlib
+			 * mounts, written only on change). Mainline reads of this
+			 * jffs2 were verified byte-identical with stock's.
+			 */
+			partition@2000000 {
+				label = "stock_modoverlay";
+				reg = <0x02000000 0x02b00000>;
+			};
+		};
+	};
+};
+
+/*
+ * The switch is left powered by the stock kexec source, i.e. without a PMB
+ * reference, so the power-domain code can never regress the LAN path.
+ */
+/*
+ * USB2 host: no PMB power-domains reference, same as the switch. Stock leaves
+ * USB2X powered across the kexec and pd_ignore_unused keeps genpd from turning
+ * the unreferenced domain off. No PHY driver exists for 63381 yet, so this
+ * relies on the PHY state stock leaves behind.
+ */
+&usbh {
+	status = "okay";
+};
+
+&ehci {
+	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&ohci {
+	/*
+	 * Disabled for now. A real USB stick (2026-11-21) failed to enumerate
+	 * on EHCI (repeated device-descriptor-read timeouts, error -145), hub
+	 * logic fell back to the OHCI companion for full/low-speed, and
+	 * OHCI's own frame-counter watchdog then tripped ("frame counter not
+	 * updating; disabled" / "HC died; cleaning up"). The crash that
+	 * followed is in upstream ohci-hcd.c's dead-controller URB-unlink
+	 * cleanup (not our code: disassembly of the oops puts the real fault
+	 * well inside unexported static code between the ohci_setup and
+	 * ohci_hub_control symbols, a doubly-linked-list unlink sequence) -
+	 * on an MIPS core whose bus-error PC reporting is imprecise, so the
+	 * exact instruction isn't trustworthy, only "somewhere in that dead-HC
+	 * path". USB mass storage is high-speed in practice, so losing the
+	 * full/low-speed companion costs nothing for that use case and
+	 * removes the crash path entirely while EHCI enumeration itself is
+	 * still being chased. Re-enable once that upstream path is fixed or
+	 * backported. See docs/README.md#tg788-hardware-status.
+	 */
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+/*
+ * LED controller outputs, mapped on the live stock firmware by toggling each
+ * /sys/class/leds entry (tools/ledmap788.sh). Stock
+ * routes 0-4 and 11-13 through the serial shifter (SERIAL_LED_SHIFT_SEL
+ * 0x381f); 18/19 are parallel pins. Orange = red + green. LEDs 5 and 8-10 are
+ * hardware-driven (HW_LED_EN 0x720), so the boot configuration is kept.
+ */
+/*
+ * DSL core: open xDSL driver (bcm63xx-xdsl, 63381 variant). This unit has no
+ * line, so the bring-up goal is: PHY image loads, PHY boots and handshakes.
+ */
+&xdsl {
+	memory-region = <&dsl_phy_page>;
+	/* VANT-2 template boardparms id 0x41 (VANT-Z inherits it); taken as the
+	 * AFE id by its format, see */
+	brcm,afe-id = <0x40808200>;
+	status = "okay";
+};
+
+/*
+ * FXS: Si32260 dual SLIC (FCC photo marking "32260-FM2", ID register part
+ * code 0; the stock VANT-Z boardparms call it BP_VD_SILABS_32261), 2 FXS,
+ * SPI slave select 1, reset GPIO 22 active-low (
+ * vantz-voice-boardparms.txt). The Si32260 is rated for -110 V battery (the
+ * 32261 for -140 V): the stock MultiBOM[4] presets (VBATH 60 V, VBATR 96 V)
+ * must not be raised. Line power (DC-DC) verified 2026-11-21 with
+ * enable_dcdc=1: VBAT 59.1/59.0 V. PCLK/FSYNC come from the PCM block
+ * (bcm63268-pcm, 63381 variant): FXS1 = TS0 -> PCM channel 0, FXS2 = TS1
+ * -> channel 1, as the stock boardparms.
+ */
+&pcm {
+	brcm,timeslots = <0 1>;
+	status = "okay";
+};
+
+/* both FXS lines as one DAHDI span (bcm63xx-voice-dahdi; not autoloaded) */
+/ {
+	fxs {
+		compatible = "brcm,bcm63xx-fxs-dahdi";
+		brcm,slic = <&slic>;
+		brcm,pcm = <&pcm>;
+	};
+};
+
+&hsspi {
+	status = "okay";
+
+	slic: slic@1 {
+		compatible = "silabs,si32260";
+		reg = <1>;
+		spi-max-frequency = <1000000>;
+		spi-cpol;
+		spi-cpha;
+		reset-gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
+		clocks = <&pcm>;
+		clock-names = "pclk";
+		silabs,pcm-timeslots = <0 1>;
+		/* VANT-Z deviceProfile 5 -> BOM type 2 -> MultiBOM[4] (bomOpt 3,
+		 * batType 1), from the TG788's own endpointdd jump tables */
+		silabs,general-config = <4>;
+	};
+};
+
+&leds {
+	brcm,keep-boot-config;
+	status = "okay";
+
+	led@0 {
+		reg = <0>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = LED_FUNCTION_WLAN;
+	};
+
+	led@1 {
+		reg = <1>;
+		color = <LED_COLOR_ID_RED>;
+		function = LED_FUNCTION_WPS;
+	};
+
+	led@2 {
+		reg = <2>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = LED_FUNCTION_WPS;
+	};
+
+	led@3 {
+		reg = <3>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = "broadband";
+	};
+
+	led@4 {
+		reg = <4>;
+		color = <LED_COLOR_ID_RED>;
+		function = "internet";
+	};
+
+	led@11 {
+		reg = <11>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = LED_FUNCTION_LAN;
+	};
+
+	led_power_red: led@12 {
+		reg = <12>;
+		color = <LED_COLOR_ID_RED>;
+		function = LED_FUNCTION_POWER;
+	};
+
+	led_power_green: led@13 {
+		reg = <13>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = LED_FUNCTION_POWER;
+	};
+
+	led_upgrade: led@18 {
+		reg = <18>;
+		color = <LED_COLOR_ID_BLUE>;
+		function = "upgrade";
+	};
+
+	led@19 {
+		reg = <19>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = "internet";
+	};
+};
+
+&xtm {
+	status = "disabled";
+
+	/* placeholder MAC until eripv2 is read (NAND stays off); ptm0 is the
+	 * WAN side, keep it distinct from the LAN switch MAC above. */
+	local-mac-address = [02 00 63 38 10 02];
+};
+
+/*
+ * PCIe: BCM43217 Wi-Fi (14e4:a8db, b43/bcma), driven by pcie-bcm63381
+ * (patches-wip/604). By default the driver retrains the link with a PERST#
+ * cycle. To keep the link the stock kernel trained instead, add
+ * pcie_bcm63381.adopt_link=1 to CONFIG_CMDLINE. Wi-Fi also needs a bcma
+ * fallback SPROM node (bus 1, dev 0) built from the stock wl NVRAM; see
+ * docs/README.md#pcie.
+ */
+&pcie {
+	status = "okay";
+};

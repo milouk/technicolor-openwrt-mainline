@@ -1,0 +1,705 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Broadcom BCM63381 (BMIPS4350, 2 threads) SoC.
+ *
+ * Address and IRQ sources (Broadcom GPL SDK, as mirrored in
+ * Asuswrt-Merlin/asuswrt-merlin.ng release/src-rt-5.02L.07p2axhnd):
+ *   [MAP]  shared/opensource/include/bcm963xx/63381_map_part.h
+ *   [INTR] shared/opensource/include/bcm963xx/63381_intr.h
+ *   [IRQC] kernel/linux-4.1/arch/mips/bcm963xx/irq.c
+ *   [PROM] kernel/linux-4.1/arch/mips/bcm963xx/prom.c
+ *   [SETUP] kernel/linux-4.1/arch/mips/bcm963xx/setup.c
+ *   [DTS]  kernel/dts/63381/963381.dts
+ *   [PMC]  shared/opensource/include/pmc/pmc_drv.h (CONFIG_BCM963381)
+ *
+ * Interrupt numbers are hwirq bits of the L1 controller, i.e. the Broadcom
+ * INTERRUPT_ID_* value minus INTERNAL_ISR_TABLE_OFFSET (8) [INTR]:
+ *   0-31 IrqStatus low, 32-63 IrqStatus high, 64-127 ExtIrqStatus.
+ * ISR table offsets [INTR]: ISR=8, HIGH=40, EXT=72.
+ *
+ * Beyond the minimal M2 shell (CPU/UART/intc/timer/switch/reboot), this dtsi
+ * now also describes the blocks that need PMB power-up: PMB controller, USB2
+ * host, SAR (XTM), the LED controller and PCIe. DSL is described but kept
+ * disabled (it additionally needs the TG788's own adsl_phy.bin, which we do
+ * not have). Everything here that is not on the proven M2 boot path is left
+ * "disabled" and switched on by the board DTS, so the working image is never
+ * broken by a block that still needs a hardware test.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/soc/bcm-pmb.h>
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "brcm,bcm63381";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+	};
+
+	chosen {
+		bootargs = "earlycon";
+		stdout-path = "serial0:115200n8";
+	};
+
+	clocks {
+		/*
+		 * 50 MHz peripheral clock: [MAP] Timer.WDResetCount comment
+		 * ("Number of 50-MHz ticks") and the live UART0 baudword 13
+		 * at 115200 (bcm63xx_uart: round(50e6 / 2 / (16 * 115200)) - 1
+		 * = 13; a 27 MHz or 64 MHz clock would give 6 or 16).
+		 */
+		periph_osc: periph-osc {
+			compatible = "fixed-clock";
+
+			#clock-cells = <0>;
+
+			clock-frequency = <50000000>;
+			clock-output-names = "periph";
+		};
+
+		/* HS-SPI PLL: same HS-SPI block as BCM63268 (400 MHz there) */
+		hsspi_osc: hsspi-osc {
+			compatible = "fixed-clock";
+
+			#clock-cells = <0>;
+
+			clock-frequency = <400000000>;
+			clock-output-names = "hsspi_osc";
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+
+		/*
+		 * CP0 count runs at CPU/2 [SETUP plat_time_init:
+		 * mips_hpt_frequency = calculateCpuSpeed() / 2]. CPU clock comes
+		 * from MISC->miscStrapBus[1:0] -> {300, 800, 480, 600} MHz
+		 * [PROM cpu_speed_table]; the TG788vac v3 reports BogoMIPS
+		 * ~600, i.e. the 600 MHz strap. Board files may override.
+		 */
+		mips-hpt-frequency = <300000000>;
+
+		cpu@0 {
+			compatible = "brcm,bmips4350", "mips,mips4Kc";
+			device_type = "cpu";
+			reg = <0>;
+		};
+
+		cpu@1 {
+			compatible = "brcm,bmips4350", "mips,mips4Kc";
+			device_type = "cpu";
+			reg = <1>;
+		};
+	};
+
+	cpu_intc: interrupt-controller {
+		#address-cells = <0>;
+		compatible = "mti,cpu-interrupt-controller";
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0>;
+	};
+
+	ubus {
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		compatible = "simple-bus";
+		ranges;
+
+		/*
+		 * PERF_BASE 0x10000000 [MAP]: PerfControl
+		 *   0x10 IrqStatus (u64), 0x18 ExtIrqStatus (u64) - shared
+		 *   0x20 + n * 0x20: IrqControl[n] { IrqMask, ExtIrqMask (u64) }
+		 * TP0 is wired to CPU HW INT 0 (IP2), TP1 to HW INT 1 (IP3)
+		 * [IRQC plat_irq_dispatch / arch_init_irq], and the dispatcher
+		 * uses PERF->IrqStatus & IrqControl[cpu].IrqMask [IRQC].
+		 */
+		periph_intc: interrupt-controller@10000010 {
+			#address-cells = <0>;
+			compatible = "brcm,bcm63381-l1-intc";
+			reg = <0x10000010 0x10>,
+			      <0x10000020 0x10>,
+			      <0x10000040 0x10>;
+
+			interrupt-controller;
+			#interrupt-cells = <1>;
+
+			interrupt-parent = <&cpu_intc>;
+			interrupts = <2>, <3>;
+		};
+
+		/*
+		 * TIMR_BASE 0x100000c0 [MAP]: WatchDogDefCount @0x28,
+		 * WatchDogCtl @0x2c (0xff00/0x00ff start, 0xee00/0x00ee stop),
+		 * WDResetCount @0x30, same programming model as bcm7038-wdt.
+		 * [DTS] places the watchdog at ubus offset 0xe8 as well.
+		 */
+		wdt: watchdog@100000e8 {
+			compatible = "brcm,bcm7038-wdt";
+			reg = <0x100000e8 0xc>;
+
+			clocks = <&periph_osc>;
+
+			timeout-sec = <30>;
+			/* procd opens /dev/watchdog early in boot and takes over
+			 * from the watchdog kexec_tch arms (debug_wdt=, max 85 s
+			 * at 50 MHz). The old "procd starves it" theory was wrong:
+			 * those resets were kexec_tch's never-serviced arm. */
+		};
+
+		/* Timer.SoftRst @0x34 (0x100000f4), bit 0 = SOFT_RESET [MAP] */
+		soft_rst: syscon@100000f4 {
+			compatible = "syscon", "simple-mfd";
+			reg = <0x100000f4 0x4>;
+			native-endian;
+
+			syscon-reboot {
+				compatible = "syscon-reboot";
+				offset = <0x0>;
+				mask = <0x1>;
+			};
+		};
+
+		/*
+		 * PMB (Power Management Bus) master: ProcessMonitorRegs.PMBM[2]
+		 * at PROC_MON_BASE(0x10280000) + 0xc0 [MAP/PMC]. Two buses of
+		 * 0x20 (PMBMaster: ctrl/wr_data/timeout/rd_data + 4 reserved).
+		 * The bcm-pmb driver addresses bus n at base + n * 0x20, so reg
+		 * covers both buses (0x40).
+		 *
+		 * 63381 BPCM device map (bus:device, from pmc_drv.h
+		 * CONFIG_BCM963381): USB2X 0:0, USB30 0:1, PCIE0 0:2, MIPS 0:3,
+		 * MEMC 0:4, SAR 1:8, SWITCH 1:9, PCM 1:10, PERIPH 1:11,
+		 * VDSL3_MIPS 1:12, VDSL3_CORE 1:13. The driver's 63381 table
+		 * wires USB2X, PCIE0, SAR and SWITCH (patch 130).
+		 *
+		 * "big-endian": the BPCM data payload is byte-swapped for this
+		 * big-endian SoC (of_device_is_big_endian -> be32). The MMIO
+		 * accessor swap (readl/writel vs __raw on BE BMIPS) is the one
+		 * item to confirm on hardware; see docs/README.md#bcm63381-soc-reference.
+		 */
+		/*
+		 * PMC (power management controller) host interface: control
+		 * block + DQM mailbox (struct Pmc @ PMC_BASE 0x10200000, ctrl at
+		 * +0x1000, DQM at +0x1800, queue data at +0x1c00). The PMC boot
+		 * ROM answers read-only commands; used for the on-die PVT
+		 * temperature (patch 140).
+		 */
+		pmc: pmc@10201000 {
+			compatible = "brcm,bcm63381-pmc";
+			reg = <0x10201000 0x1000>;
+		};
+
+		pmb: power-controller@102800c0 {
+			compatible = "brcm,bcm63381-pmb";
+			reg = <0x102800c0 0x40>;
+			big-endian;
+
+			#power-domain-cells = <1>;
+		};
+
+		/* UART_BASE 0x10000280, INTERRUPT_ID_UART = 8 + 0 [MAP][INTR] */
+		uart0: serial@10000280 {
+			compatible = "brcm,bcm6345-uart";
+			reg = <0x10000280 0x18>;
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <0>;
+
+			clocks = <&periph_osc>;
+			clock-names = "periph";
+
+			status = "disabled";
+		};
+
+		/* UART1_BASE 0x100002a0, INTERRUPT_ID_UART1 = 8 + 1 [MAP][INTR] */
+		uart1: serial@100002a0 {
+			compatible = "brcm,bcm6345-uart";
+			reg = <0x100002a0 0x18>;
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <1>;
+
+			clocks = <&periph_osc>;
+			clock-names = "periph";
+
+			status = "disabled";
+		};
+
+		/*
+		 * LED controller @ LED_BASE 0x10000300 [MAP]. Upstream
+		 * leds-bcm63138 binds "brcm,bcm63381-leds" (followed by the
+		 * "brcm,bcm63138-leds" fallback); 32 LEDs, parallel or serial,
+		 * B0 fields from +0xb4. reg size 0xdc matches the binding.
+		 *
+		 * VANT-Z drives its panel LEDs off the controller's SERIAL
+		 * shifter (stock boardparms: bp_usSerialLedClk=GPIO16,
+		 * SerialLedData=GPIO17, SerialLedMask=GPIO24), plus a few direct
+		 * GPIOs. The Technicolor bp_id -> LED-name map (power/broadband/
+		 * internet/iptv/voip/wireless/wps/upgrade/ethernet, see the live
+		 * /sys/class/leds list in) is NOT calibrated to
+		 * controller pin numbers, and leds-bcm63138's serial support is
+		 * not documented. So the controller is described and bound, but
+		 * no child "led@N" is asserted here: the pin map is settled on
+		 * the live stock box (toggle each /sys/class/leds entry and read
+		 * /sys/kernel/debug/gpio) before committing a child list.
+		 *
+		 * NOTE: leds-bcm63138 uses readl/writel; its big-endian-MIPS
+		 * behaviour is a hardware-test item (same caveat as the PMB).
+		 */
+		/*
+		 * GPIO: five 32-bit banks, GPIODir[5] @0x10000180 and
+		 * GPIOData[5] @0x10000194 [MAP]. No pinctrl driver: pins keep the
+		 * function the stock firmware muxed (e.g. GPIO16/17/24 = serial
+		 * LED clock/data/mask, GPIO19/39 = parallel LEDs 19/18).
+		 */
+		gpio0: gpio@10000180 {
+			compatible = "brcm,bcm6345-gpio";
+			reg-names = "dirout", "dat";
+			reg = <0x10000180 4>, <0x10000194 4>;
+			native-endian;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		gpio1: gpio@10000184 {
+			compatible = "brcm,bcm6345-gpio";
+			reg-names = "dirout", "dat";
+			reg = <0x10000184 4>, <0x10000198 4>;
+			native-endian;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		gpio2: gpio@10000188 {
+			compatible = "brcm,bcm6345-gpio";
+			reg-names = "dirout", "dat";
+			reg = <0x10000188 4>, <0x1000019c 4>;
+			native-endian;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		gpio3: gpio@1000018c {
+			compatible = "brcm,bcm6345-gpio";
+			reg-names = "dirout", "dat";
+			reg = <0x1000018c 4>, <0x100001a0 4>;
+			native-endian;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		gpio4: gpio@10000190 {
+			compatible = "brcm,bcm6345-gpio";
+			reg-names = "dirout", "dat";
+			reg = <0x10000190 4>, <0x100001a4 4>;
+			native-endian;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		/*
+		 * DSL core: DHIF mailbox 0x10456000
+		 * (+0x34/+0x38/+0x3c as on the 63268), PHY LMEM 0x10500000 (the
+		 * interface block is at +0x4ff90), PHY MIPS reset via the PMB bus 1
+		 * master (BPCM VDSL3_MIPS); XDSL hwirq 8 [INTR].
+		 */
+		xdsl: dsl@10456000 {
+			compatible = "brcm,bcm63381-xdsl";
+			reg = <0x10456000 0x100>,
+			      <0x10500000 0x50000>,
+			      <0x102800e0 0x20>;
+			reg-names = "dhif", "lmem", "pmb";
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <8>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * HS-SPI @ HSSPIM_BASE 0x10001000 [MAP], identical to the BCM63268
+		 * block; hwirq 5 [INTR]. The stock kernel leaves it clocked and out
+		 * of reset (its ProSLIC is spi1.1), so no gate/reset is described.
+		 */
+		hsspi: spi@10001000 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			compatible = "brcm,bcm6328-hsspi";
+			reg = <0x10001000 0x600>;
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <5>;
+
+			clocks = <&hsspi_osc>;
+			clock-names = "hsspi";
+
+			status = "disabled";
+		};
+
+		/*
+		 * PCM voice block (stock TG788 endpointdd pcm63381_init, see
+		 *): control + NCO + slot table at
+		 * 0x10010c00, its IUDMA at 0x10011000, and the GPIO test-port
+		 * pinmux registers (GPIO_BASE + 0x3c) for GPIO 70-73 -> PCM.
+		 * One interrupt: IUDMA RX channel 0 = stock IRQ 92 "voip" =
+		 * hwirq 84. PMB bus 1 device 10. Provides PCLK (2.048 MHz) to
+		 * the SLIC.
+		 */
+		pcm: pcm@10010c00 {
+			compatible = "brcm,bcm63381-pcm";
+			reg = <0x10010c00 0x80>,
+			      <0x10011000 0x420>,
+			      <0x100001bc 0xc>;
+			reg-names = "pcm", "dma", "pinmux";
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <84>;
+			interrupt-names = "rx";
+
+			power-domains = <&pmb BCM_PMB_PCM>;
+			#clock-cells = <0>;
+
+			status = "disabled";
+		};
+
+		leds: leds@10000300 {
+			compatible = "brcm,bcm63381-leds", "brcm,bcm63138-leds";
+			reg = <0x10000300 0xdc>;
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * NAND_REG_BASE 0x10002000 (cache at +0x400), NAND_INTR_BASE
+		 * 0x10000100 [MAP]; controller v7.0 [DTS: "brcm,nand-bcm63xx",
+		 * "brcm,brcmnand-v7.0", reg <0x2000 0x600>, <0x100 0x10>],
+		 * live NandRevision 0x80000700. INTERRUPT_ID_NAND_FLASH = 8 + 6
+		 * [INTR].
+		 *
+		 * Must stay disabled until the big-endian path of the BCMBCA
+		 * glue is checked. When enabled, every partition must be
+		 * read-only and nand-on-flash-bbt must NOT be used (it writes a
+		 * BBT when none is found).
+		 */
+		nflash: nand-controller@10002000 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			compatible = "brcm,nand-bcm63138",
+				     "brcm,brcmnand-v7.0",
+				     "brcm,brcmnand";
+			reg = <0x10002000 0x600>,
+			      <0x10000100 0x10>;
+			reg-names = "nand",
+				    "nand-int-base";
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <6>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * USBH_CFG_BASE 0x1000c200, EHCI 0x1000c300, OHCI 0x1000c400
+		 * [MAP]; INTERRUPT_ID_USBH = 8 + 104, INTERRUPT_ID_USBH20 =
+		 * 8 + 105 [INTR].
+		 *
+		 * USB2X is powered through the PMB (bus 0, device 0,
+		 * BCM_PMB_HOST_USB -> all zones). There is no mainline 63381
+		 * USB-PHY driver (OpenWrt phy-bcm63xx-usbh stops at 63268,
+		 * phy-brcm-usb has no 63381 variant), so no "phys" is described:
+		 * generic-ehci/-ohci attach without a PHY and the port relies on
+		 * the PMB power domain plus the PHY/LDO state left by the stock
+		 * kernel or bootloader. Enabled by the board DTS.
+		 */
+		/*
+		 * USB host PHY (USBH_CFG_BASE 0x1000c200, BCM6318 layout):
+		 * patch 141 adds the 63381 power-on sequence (PLL LDO/bandgap,
+		 * UTMI + PLL reset release, MDIO eye fix). Powered through the
+		 * PMB (USB2X, bus 0 device 0); no clock gate, no reset line.
+		 */
+		usbh: usb-phy@1000c200 {
+			compatible = "brcm,bcm63381-usbh-phy";
+			reg = <0x1000c200 0x58>;
+			power-domains = <&pmb BCM_PMB_HOST_USB>;
+			#phy-cells = <1>;
+
+			status = "disabled";
+		};
+
+		ehci: usb@1000c300 {
+			compatible = "brcm,bcm63381-ehci", "generic-ehci";
+			reg = <0x1000c300 0x100>;
+			big-endian;
+			spurious-oc;
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <105>;
+
+			phys = <&usbh 0>;
+			power-domains = <&pmb BCM_PMB_HOST_USB>;
+
+			status = "disabled";
+		};
+
+		ohci: usb@1000c400 {
+			compatible = "brcm,bcm63381-ohci", "generic-ohci";
+			reg = <0x1000c400 0x100>;
+			big-endian;
+			no-big-frame-no;
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <104>;
+
+			phys = <&usbh 0>;
+			power-domains = <&pmb BCM_PMB_HOST_USB>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * MISC_BASE 0x10000200, Misc.miscPCIECtrl @+0x0 [MAP]: bit 0 is the
+		 * port-0 PCIe reset, active low (MISC_PCIE_CTRL_CORE_SOFT_RESET_MASK).
+		 * Broadcom clears it, programs the SerDes and sets it again
+		 * (pci-bcm963xx.c bcm63xx_pcie_pcie_reset()); mainline drives the
+		 * BCM4908 equivalent as PERST#. The register is native-endian, so it
+		 * is a reset-bcm6345 controller (__raw accessors, assert = clear bit)
+		 * and not "brcm,bcm4908-misc-pcie-reset": reset-simple uses readl(),
+		 * which byte-swaps under SWAP_IO_SPACE.
+		 */
+		misc_pcie_rst: reset-controller@10000200 {
+			compatible = "brcm,bcm6345-reset";
+			reg = <0x10000200 0x4>;
+			#reset-cells = <1>;
+		};
+
+		/*
+		 * PCIe root complex @ PCIE_BASE 0x10020000 [MAP]: the Broadcom BCA
+		 * "PCIe3 core", the same IP as pcie-brcmstb's BCM4908 (RC config @+0,
+		 * PRIV1 @+0x428, MDIO @+0x1100, MISC @+0x4000, EXT_CFG data/index
+		 * @+0x8000/+0x9000, CPU_INTR1 @+0x9400). All of its registers are
+		 * native-endian. Driven by pcie-bcm63381 (patches-wip/604, legacy
+		 * bmips PCI); see docs/README.md#pcie.
+		 *
+		 * Outbound: PCIEH_MEM2 0xa0000000/512 MB with PCI address == CPU
+		 * address (the stock "bcm63xx pcie memory space"). PCIEH_MEM1
+		 * 0x10600000 is only the stock kernel's fake bus-0 USB window.
+		 * Inbound: RC BAR1 maps PCI 0..256 MB onto DRAM 0, as Broadcom's
+		 * DDR_UBUS_ADDRESS_BASE 0 + RC_BAR_CONFIG_LO_SIZE_256MB do.
+		 * CPU_INTR1 ORs INTA..D onto INTERRUPT_ID_PCIE_RC = 8 + 28, which is
+		 * hwirq 28 [INTR] (live: wl0 on IRQ 36).
+		 *
+		 * NO power-domains. The stock kernel leaves PMB PCIE0 (0:2) on across
+		 * kexec, and the big-endian bcm-pmb path has not been reliable (see
+		 * the switch). A cold boot would first need PMB PCIE0 zone 0 on and
+		 * BPCM sr_control = 0 (Broadcom pmc_pcie_power_up()).
+		 */
+		pcie: pcie@10020000 {
+			compatible = "brcm,bcm63381-pcie";
+			reg = <0x10020000 0xa000>;
+
+			#address-cells = <3>;
+			#size-cells = <2>;
+			device_type = "pci";
+			bus-range = <0x00 0x01>;
+
+			ranges = <0x02000000 0 0xa0000000 0xa0000000 0 0x20000000>;
+			dma-ranges = <0x02000000 0 0x00000000 0x00000000 0 0x10000000>;
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <28>;
+
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 0>;
+			interrupt-map = <0 0 0 0 &periph_intc 28>;
+
+			resets = <&misc_pcie_rst 0>;
+			reset-names = "perst";
+
+			status = "disabled";
+		};
+
+		/*
+		 * Switch iuDMA: SWITCH_DMA_BASE 0x10088000, DmaRegs with chcfg[]
+		 * at +0x200 and stram at +0x400 [MAP], register-identical to
+		 * BCM63268. INTERRUPT_ID_ENETSW_RX_DMA_0 = 8 + 15,
+		 * INTERRUPT_ID_SWITCH_TX_DMA_0 = 8 + 19 [INTR]. Channel 0 = RX,
+		 * 1 = TX as on BCM63268.
+		 *
+		 * The switch sits in the PMB SWITCH domain (1:9). It is left
+		 * WITHOUT a power-domains reference on purpose: on the proven
+		 * kexec-from-stock boot the stock kernel leaves it powered, and
+		 * forcing a PMB power transition before the BE MMIO path is
+		 * verified could break the one block that already works. A cold
+		 * (non-kexec) boot should add: power-domains = <&pmb
+		 * BCM_PMB_SWITCH>; here and on &ethernet.
+		 */
+		ethernet: ethernet@10088000 {
+			compatible = "brcm,bcm63381-enetsw", "brcm,bcm6368-enetsw";
+			reg = <0x10088000 0x80>,
+			      <0x10088200 0x80>,
+			      <0x10088400 0x80>;
+			reg-names = "dma",
+				    "dma-channels",
+				    "dma-sram";
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <15>, <19>;
+			interrupt-names = "rx", "tx";
+
+			dma-rx = <0>;
+			dma-tx = <1>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * Robo switch: SWITCH_BASE 0x10080000 [MAP], IMP port 8, four
+		 * internal 10/100 EPHYs. Same EthSwRegs layout as BCM63268,
+		 * incl. mdio_ctrl/mdio_data at +0xb0/+0xb4 [MAP].
+		 */
+		switch0: switch@10080000 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			compatible = "brcm,bcm63381-switch", "brcm,bcm63xx-switch";
+			reg = <0x10080000 0x8000>;
+			big-endian;
+
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@8 {
+					reg = <8>;
+
+					phy-mode = "internal";
+					ethernet = <&ethernet>;
+
+					fixed-link {
+						speed = <1000>;
+						full-duplex;
+					};
+				};
+			};
+		};
+
+		mdio: mdio@100800b0 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			compatible = "brcm,bcm6368-mdio-mux";
+			reg = <0x100800b0 0x8>;
+
+			status = "disabled";
+
+			mdio_int: mdio@0 {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				reg = <0>;
+			};
+
+			mdio_ext: mdio@1 {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				reg = <1>;
+			};
+		};
+
+		/*
+		 * SAR (XTM) processor @ SAR_BASE 0x10014000 and its iuDMA @
+		 * SAR_DMA_BASE 0x10017800 [MAP]. Every SAR sub-block offset is
+		 * identical to the BCM63268 (diffed), and the iuDMA is the same
+		 * DmaRegs engine (controller cfg @+0, chcfg[] @+0x200, state RAM
+		 * @+0x400). INTERRUPT_ID_ATM_DMA_0 = 72 -> hwirq 64 [INTR] (RX
+		 * DMA channel 0, driver RX_CHAN). Powered via PMB SAR (1:8).
+		 *
+		 * Driven by our bcm63xx-xtm driver (package kmod-bcm63xx-xtm,
+		 * compatible "brcm,bcm63381-xtm"): it ioremaps "sar"/"dma"/
+		 * "dma-channels"/"dma-sram" by name, so only the bases change
+		 * from the 63268. Disabled by default: it only passes traffic
+		 * once DSL reaches showtime, and its SAR-config replay still
+		 * holds 63268 live values (see the driver). Enabled by the
+		 * board DTS for build/bind bring-up.
+		 */
+		xtm: xtm@10014000 {
+			compatible = "brcm,bcm63381-xtm";
+			reg = <0x10014000 0x2000>,
+			      <0x10017800 0x200>,
+			      <0x10017a00 0x200>,
+			      <0x10017c00 0x200>;
+			reg-names = "sar",
+				    "dma",
+				    "dma-channels",
+				    "dma-sram";
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <64>;
+
+			power-domains = <&pmb BCM_PMB_SAR>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * VDSL PHY @ DSLPHY_BASE 0x10400000, on-chip AFE @
+		 * DSLPHY_AFE_BASE 0x10457200, shared LMEM @ DSLLMEM_BASE
+		 * 0x10500000 [MAP]. INTERRUPT_ID (live): 16 "dsl" -> hwirq 8.
+		 * Powered via PMB VDSL3_MIPS (1:12) and VDSL3_CORE (1:13), plus
+		 * the AFE PLL (1:14) - these are documented but NOT wired to a
+		 * genpd id yet (no consumer id in the bcm-pmb 63381 table).
+		 *
+		 * BLOCKED on firmware: the open bcm63xx-xdsl host driver can
+		 * drive this core, but it needs the TG788vac v3's OWN 63381 DSL
+		 * PHY image (adsl_phy.bin / adslcore63381). blobs/adsl_phy.bin
+		 * in this repo is the TG789's 63168 image and will NOT run on a
+		 * 63381 (chip-specific adslcore). The 63381 blob has to be
+		 * pulled from the TG788's stock rootfs first. See
+		 * docs/README.md#bcm63381-soc-reference "DSL blob blocker".
+		 */
+		dsl: dsl-phy@10400000 {
+			compatible = "brcm,bcm63381-xdsl";
+			reg = <0x10400000 0x4000>,
+			      <0x10457200 0x200>,
+			      <0x10500000 0x60000>;
+			reg-names = "phy",
+				    "afe",
+				    "lmem";
+
+			interrupt-parent = <&periph_intc>;
+			interrupts = <8>;
+
+			status = "disabled";
+		};
+
+		/*
+		 * Not described yet (need new drivers / PMB domains without a
+		 * mainline consumer):
+		 *   USB3 xHCI 0x10035000 (PMB USB30 0:1) - probably unused here
+		 *   PCM/voice 0x1001xxxx (PMB PCM 1:10)
+		 *   PMC 0x10200000, PROC_MON 0x10280000 (PMB master @+0xc0 above)
+		 */
+	};
+};
