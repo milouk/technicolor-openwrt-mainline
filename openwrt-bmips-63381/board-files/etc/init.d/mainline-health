@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# Health marker for the stock-side auto-kexec guard (tools/autokexec/).
+# One word in the reserved black-box page (0x07ff4000, no-map in the DTS and
+# never touched by CFE or the stock firmware), read back by stock on its next
+# boot with the read-only rdmem tool:
+#   "KXAT" written by kexec_tch right before the jump
+#   "BOOT" here, as soon as userspace runs
+#   "OKAY" here, after 5 minutes of uptime
+# A warm reset (watchdog, reboot) keeps the word; a power cut loses it.
+START=11
+MARKER=0x07ff4ff0
+
+start() {
+	devmem $MARKER 32 0x424f4f54			# "BOOT"
+	(
+		sleep 300
+		devmem $MARKER 32 0x4f4b4159		# "OKAY"
+	) </dev/null >/dev/null 2>&1 &
+}

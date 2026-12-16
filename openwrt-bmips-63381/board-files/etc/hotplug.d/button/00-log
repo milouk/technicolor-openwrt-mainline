@@ -1,0 +1,4 @@
+#!/bin/sh
+# Log every button event (name, pressed/released, seconds held), so a press
+# can be confirmed with: logread -e button
+logger -t button "$BUTTON $ACTION${SEEN:+ (held ${SEEN}s)}"

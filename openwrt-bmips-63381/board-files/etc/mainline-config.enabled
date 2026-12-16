@@ -1,0 +1,3 @@
+# Present = persistent settings are on (/etc/init.d/mainline-config):
+# restore at boot, save within 60 s of a change and at shutdown, into
+# stock's jffs2 overlay (docs/README.md#persistent-settings). Delete to turn it off.

@@ -1,0 +1,146 @@
+#!/bin/sh
+# Persistent settings for the RAM-booted mainline OpenWrt on the TG788.
+#
+# The image is an initramfs, so /etc starts fresh on every boot. The config
+# is kept as one tarball in a directory of its own at the top of stock's
+# jffs2 overlay (the stock_modoverlay MTD partition, the former bank_1),
+# next to stock's own bank_mod directory, which stock never looks at.
+#
+#   restore   boot: read-only mount, unpack the saved config, unmount
+#   save      tar the config set; only if it changed, mount writable (zlib,
+#             the compressor stock uses), write a new file, rename, unmount
+#   watch     save every 60 s (catches uci commits and password changes)
+#   status    show what is saved
+#
+# Writes happen only on change, through a short-lived mount, to one file,
+# and are read back from flash before they count as saved.
+# Mainline reads of this jffs2 were verified byte-identical with stock's, and
+# both kernels use the same 8-byte OOB cleanmarker (spare bytes 1-8).
+#
+# Mainline never erases here: right after a writable mount it stops jffs2's
+# background GC thread, so it only appends nodes into pages stock already
+# erased. All erasing and clean-marking stays with stock's own NAND driver,
+# whose GC runs during the stock phase of every boot.
+
+D=/var/run/mainline-cfg.mnt
+DIR=mainline-cfg
+LOCK=/var/run/mainline-cfg.lock
+SUM=/var/run/mainline-cfg.md5
+BROKEN=/var/run/mainline-cfg.broken
+FILES="/etc/config /etc/shadow /etc/passwd /etc/group /etc/dropbear /etc/rc.local
+/etc/crontabs /etc/firewall.user /etc/hosts /etc/uhttpd.crt /etc/uhttpd.key /etc/sysupgrade.conf"
+
+# the kernel log: restore runs before logd starts; logread shows it too
+log() { echo "<5>mainline-config: $*" > /dev/kmsg 2>/dev/null; }
+
+mtdblk() {
+	local n
+	n=$(grep '"stock_modoverlay"' /proc/mtd | cut -d: -f1 | sed 's/mtd//')
+	[ -n "$n" ] && [ -b /dev/mtdblock$n ] && echo /dev/mtdblock$n
+}
+
+# stop the jffs2 GC thread of mtd $1 (it exits cleanly on SIGKILL); with it
+# gone, jffs2 erases nothing unless it runs out of free blocks
+gc_off() {
+	local p
+	for p in /proc/[0-9]*; do
+		[ "$(cat $p/comm 2>/dev/null)" = "jffs2_gcd_mtd$1" ] && kill -KILL ${p#/proc/} 2>/dev/null
+	done
+	return 0	# the loop's last test is usually false: don't leak it
+}
+
+mnt() {	# $1 = ro | rw
+	local dev
+	dev=$(mtdblk) || { log "no stock_modoverlay partition"; return 1; }
+	mkdir -p $D
+	if [ "$1" = rw ]; then
+		mount -t jffs2 -o rw,noatime,compr=zlib "$dev" $D || return 1
+		gc_off "${dev#/dev/mtdblock}"
+		return 0
+	else
+		mount -t jffs2 -o ro "$dev" $D
+	fi
+}
+
+# unmount, retrying briefly (a just-killed GC thread can keep it busy for
+# a moment); a mount left behind would turn the next mount into EBUSY
+umnt() {
+	local i
+	sync
+	for i in 1 2 3 4 5; do
+		umount $D 2>/dev/null && { rmdir $D 2>/dev/null; return 0; }
+		sleep 1
+	done
+	log "ERROR: cannot unmount $D: $(umount $D 2>&1)"
+	return 1
+}
+
+lock() { mkdir $LOCK 2>/dev/null; }
+unlock() { rmdir $LOCK 2>/dev/null; }
+
+# the config set (only paths that exist), relative to /
+list() {
+	local f extra
+	extra=$(grep -v '^#' /etc/sysupgrade.conf 2>/dev/null)
+	for f in $FILES $extra; do [ -e "$f" ] && echo "${f#/}"; done
+}
+
+# change detection hashes the UNCOMPRESSED tar stream: gzip stamps the time
+# into its header, so hashing the .tgz would see a change on every run
+content_sum() { tar cf - -C / $(list) 2>/dev/null | md5sum | cut -d' ' -f1; }
+
+restore() {
+	lock || return 0
+	if mnt ro; then
+		if [ -s $D/$DIR/config.tgz ] && [ -s $D/$DIR/config.md5 ] &&
+		   [ "$(md5sum $D/$DIR/config.tgz | cut -d' ' -f1)" = "$(cat $D/$DIR/config.md5)" ]; then
+			tar xzf $D/$DIR/config.tgz -C / && content_sum > $SUM &&
+				log "settings restored ($(cat $D/$DIR/config.md5))"
+		else
+			log "no saved settings yet (defaults)"
+		fi
+		umnt
+	fi
+	unlock
+}
+
+save() {
+	local new tgzsum ok= good=
+	[ -e $BROKEN ] && return 0
+	lock || { log "save already running"; return 0; }
+	new=$(content_sum)
+	if [ "$new" != "$(cat $SUM 2>/dev/null)" ]; then
+		tar czf /tmp/mainline-cfg.tgz -C / $(list) 2>/dev/null
+		tgzsum=$(md5sum /tmp/mainline-cfg.tgz | cut -d' ' -f1)
+		if mnt rw; then
+			mkdir -p $D/$DIR &&
+			cp /tmp/mainline-cfg.tgz $D/$DIR/config.tgz.new &&
+			echo "$tgzsum" > $D/$DIR/config.md5.new && sync &&
+			mv $D/$DIR/config.tgz.new $D/$DIR/config.tgz &&
+			mv $D/$DIR/config.md5.new $D/$DIR/config.md5 && ok=1
+			umnt
+		fi
+		# read back from flash: a fresh mount has no page cache
+		if [ -n "$ok" ] && mnt ro; then
+			[ "$(md5sum $D/$DIR/config.tgz 2>/dev/null | cut -d' ' -f1)" = "$tgzsum" ] &&
+				echo "$new" > $SUM && good=1 && log "settings saved ($tgzsum)"
+			umnt
+		fi
+		# any failure (write, read-back mount, mismatch) stops further writes
+		[ -n "$good" ] || { touch $BROKEN; log "ERROR: saving settings failed; no more writes until reboot"; }
+		rm -f /tmp/mainline-cfg.tgz
+	fi
+	unlock
+}
+
+case "$1" in
+restore) restore ;;
+save) save ;;
+watch) while true; do sleep 60; save; done ;;
+status)
+	mnt ro || exit 1
+	ls -la $D/$DIR 2>/dev/null || echo "nothing saved yet"
+	[ -s $D/$DIR/config.tgz ] && tar tzf $D/$DIR/config.tgz | head -30
+	umnt ;;
+*) echo "usage: $0 restore|save|watch|status"; exit 1 ;;
+esac

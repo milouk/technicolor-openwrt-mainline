@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+technicolor,tg788vac-v3)
+	ucidef_set_led_netdev "lan" "LAN" "green:lan" "br-lan" "link tx rx"
+	;;
+esac
+
+board_config_flush
+
+exit 0
