@@ -1,0 +1,2 @@
+obj-m += bcm63xx-xdsl.o
+obj-m += bcm63xx-xtm.o
