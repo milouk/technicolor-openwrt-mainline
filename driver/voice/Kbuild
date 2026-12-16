@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+# TG789vac v2 (BCM63168) FXS: Si3226x SLIC + BCM63268 PCM + DAHDI glue
+obj-m += si3226x.o
+obj-m += bcm63268-pcm.o
+
+# DAHDI glue: only when DAHDI headers are given (DAHDI_INCLUDE=<dahdi-linux>/include)
+ifneq ($(DAHDI_INCLUDE),)
+obj-m += bcm63xx-voice-dahdi.o
+CFLAGS_bcm63xx-voice-dahdi.o += -I$(DAHDI_INCLUDE)
+endif
