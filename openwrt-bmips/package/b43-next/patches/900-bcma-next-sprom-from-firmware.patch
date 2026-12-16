@@ -1,0 +1,81 @@
+--- a/bcma-next/sprom.c	2026-11-15 11:48:50
++++ b/bcma-next/sprom.c	2026-11-15 11:48:50
+@@ -16,6 +16,8 @@
+ #include <linux/io.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/slab.h>
++#include <linux/firmware.h>
++#include <linux/unaligned.h>
+ 
+ static int bcmn_fill_sprom_with_fallback(struct bcmn_bus *bus,
+ 					 struct ssbn_sprom *out)
+@@ -785,7 +787,59 @@
+ 	offset = (bcmn_read32(cc, BCMN_CC_OTPL) & BCMN_CC_OTPL_GURGN_OFFSET);
+ 	return BCMN_CC_SPROM + (offset >> 3);
+ }
++
++/*
++ * Board data from a SPROM image in /lib/firmware/b43-next/sprom-<chip>.bin
++ * (big-endian 16-bit words, as dumped from the device's own runtime SPROM).
++ * Used for boards whose SPROM is not on the chip or not on a bcm47xx NVRAM,
++ * such as the BCM63168's integrated WLAN core. A present file takes
++ * precedence: it is the device's known-good calibration. Runtime dumps of
++ * these boards often carry a stale CRC, so a mismatch only warns.
++ */
++static int bcmn_sprom_from_firmware(struct bcmn_bus *bus)
++{
++	const struct firmware *fw;
++	char name[40];
++	size_t words, i;
++	u16 *w, rev;
++	int err;
+ 
++	snprintf(name, sizeof(name), "b43-next/sprom-%04x.bin", bus->chipinfo.id);
++	err = firmware_request_nowarn(&fw, name, bus->dev);
++	if (err)
++		return err;
++	if (fw->size < 2 || fw->size % 2 || fw->size > 1024) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
++	words = fw->size / 2;
++	w = kcalloc(words, sizeof(u16), GFP_KERNEL);
++	if (!w) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++	for (i = 0; i < words; i++)
++		w[i] = get_unaligned_be16(fw->data + 2 * i);
++	release_firmware(fw);
++
++	rev = w[words - 1] & SSBN_SPROM_REVISION_REV;
++	if (rev < 8 || rev > 11) {
++		bcmn_warn(bus, "%s: unsupported SPROM revision %u\n", name, rev);
++		kfree(w);
++		return -ENOENT;
++	}
++	if (bcmn_sprom_check_crc(w, words))
++		bcmn_warn(bus, "%s: CRC mismatch, using it anyway\n", name);
++	bus->sprom.revision = rev;
++	if (rev == 11)
++		bcmn_sprom_extract_r11(bus, w);
++	else
++		bcmn_sprom_extract_r8(bus, w);
++	kfree(w);
++	bcmn_info(bus, "Using SPROM revision %u from /lib/firmware/%s\n", rev, name);
++	return 0;
++}
++
+ int bcmn_sprom_get(struct bcmn_bus *bus)
+ {
+ 	u16 offset = BCMN_CC_SPROM;
+@@ -797,6 +851,9 @@
+ 	};
+ 	int i, err = 0;
+ 
++	if (!bcmn_sprom_from_firmware(bus))
++		return 0;
++
+ 	if (!bus->drv_cc.core)
+ 		return -EOPNOTSUPP;
+ 

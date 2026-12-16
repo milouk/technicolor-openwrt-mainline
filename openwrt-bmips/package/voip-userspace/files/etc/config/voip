@@ -1,0 +1,14 @@
+config voip 'main'
+	# SAFETY GATE for the SLIC -48 V DC-DC converter (VBAT / ring battery).
+	# 0 = si3226x loads with enable_dcdc=0: SLIC initialised and verified but
+	#     the converter stays OFF, the lines are dead, nothing can be damaged.
+	#     The phone stack does NOT come all the way up in this state.
+	# 1 = full bring-up (battery on, DAHDI span + dahdi_cfg + Asterisk).
+	# Leave this 0 until you have worked through the power-up checklist in
+	# docs/README.md#voice-slic-pcm-dahdi on the real board.
+	option enable_dcdc '0'
+
+	# Let this service own Asterisk's start/stop so it always comes up AFTER
+	# the DAHDI span exists and is configured. The feed's standalone asterisk
+	# autostart is disabled on first boot to keep the ordering deterministic.
+	option manage_asterisk '1'

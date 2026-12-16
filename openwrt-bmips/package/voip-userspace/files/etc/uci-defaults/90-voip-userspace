@@ -1,0 +1,46 @@
+#!/bin/sh
+# First-boot wiring of the FXS phone stack onto the feed's asterisk + dahdi
+# packages.  Idempotent: safe to delete the stamp and re-run.
+#
+# /etc/dahdi/system.conf and /etc/config/voip are shipped straight by this
+# package (no feed owns them).  The Asterisk configs are conffiles owned by
+# the asterisk packages, so we cannot ship them directly without an opkg file
+# conflict — instead we drop our versions here at first boot, keeping one
+# backup of whatever the feed shipped.
+
+SRC=/etc/voip-userspace
+AST=/etc/asterisk
+
+if [ -d "$AST" ]; then
+	# chan_dahdi.conf: our two FXS ports replace the sample (back it up once).
+	if [ -f "$AST/chan_dahdi.conf" ] && [ ! -f "$AST/chan_dahdi.conf.feed-orig" ]; then
+		cp "$AST/chan_dahdi.conf" "$AST/chan_dahdi.conf.feed-orig"
+	fi
+	cp "$SRC/chan_dahdi.conf" "$AST/chan_dahdi.conf"
+
+	# Dialplan: install our contexts and #tryinclude them from extensions.conf.
+	cp "$SRC/extensions_fxs.conf" "$AST/extensions_fxs.conf"
+	if ! grep -q "extensions_fxs.conf" "$AST/extensions.conf" 2>/dev/null; then
+		printf '\n#tryinclude "extensions_fxs.conf"\n' >> "$AST/extensions.conf"
+	fi
+
+	# SIP trunk template: install and #tryinclude from pjsip.conf.
+	cp "$SRC/pjsip_trunk.conf" "$AST/pjsip_trunk.conf"
+	if ! grep -q "pjsip_trunk.conf" "$AST/pjsip.conf" 2>/dev/null; then
+		printf '\n#tryinclude "pjsip_trunk.conf"\n' >> "$AST/pjsip.conf"
+	fi
+
+	# Default app-level indications to Greece (the physical tones the handset
+	# hears come from the DAHDI 'gr' zone; this covers Asterisk-generated
+	# tones such as Dial()'s ringback).  Patch [general] country= in place.
+	if [ -f "$AST/indications.conf" ] && grep -qE '^[[:space:]]*country[[:space:]]*=' "$AST/indications.conf"; then
+		sed -i 's/^[[:space:]]*country[[:space:]]*=.*/country = gr/' "$AST/indications.conf"
+	fi
+fi
+
+# This service owns module order + dahdi_cfg + asterisk, so disable the feed's
+# standalone asterisk autostart and enable ours.
+[ -x /etc/init.d/asterisk ] && /etc/init.d/asterisk disable 2>/dev/null
+[ -x /etc/init.d/voip ] && /etc/init.d/voip enable 2>/dev/null
+
+exit 0

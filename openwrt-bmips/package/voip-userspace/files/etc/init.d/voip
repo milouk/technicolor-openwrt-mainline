@@ -1,0 +1,123 @@
+#!/bin/sh /etc/rc.common
+# TG789vac v2 FXS phone stack — SAFE ordered bring-up.
+#
+# Order (matches docs/README.md#voice-slic-pcm-dahdi and docs/README.md#voice-slic-pcm-dahdi):
+#   1. bcm63268-pcm      PCM block + PCLK clock for the SLIC   (must be first)
+#   2. si3226x           dual-FXS SLIC, VBAT gated by uci enable_dcdc
+#   3. dahdi + bcm63xx-voice-dahdi   the analog FXS span
+#   4. dahdi_cfg         program channels / A-law / echo / ETSI zone
+#   5. asterisk          chan_dahdi + pjsip  (phones get dial tone)
+#
+# VBAT (the -48 V battery fed to the phones) stays OFF until you set
+#   uci set voip.main.enable_dcdc=1; uci commit voip; /etc/init.d/voip restart
+# after completing the power-up checklist.  With enable_dcdc=0 this script
+# stops after step 2 with the SLIC verified but powered down.
+
+START=50
+STOP=10
+
+SYSCONF=/etc/dahdi/system.conf
+
+load_cfg() {
+	config_load voip
+	config_get_bool ENABLE_DCDC main enable_dcdc 0
+	config_get_bool MANAGE_AST  main manage_asterisk 1
+}
+
+# /proc/modules uses underscores in module names
+modloaded() { grep -q "^${1} " /proc/modules 2>/dev/null; }
+
+# si3226x's enable_dcdc is read-only once loaded (0444): prints Y or N
+dcdc_param() { cat /sys/module/si3226x/parameters/enable_dcdc 2>/dev/null; }
+
+# The DAHDI glue module stays loaded even when its probe refused (no VBAT),
+# so "loaded" does not mean "span registered".
+glue_bound() {
+	find /sys/bus/platform/drivers/bcm63xx-fxs-dahdi -maxdepth 1 -type l \
+		! -name module 2>/dev/null | grep -q .
+}
+
+start() {
+	load_cfg
+
+	# 1. PCM block first (provides the PCLK the SLIC clocks off).
+	if ! modloaded bcm63268_pcm; then
+		modprobe bcm63268-pcm || { logger -t voip "FATAL: bcm63268-pcm load failed"; return 1; }
+	fi
+
+	# 2. SLIC. enable_dcdc gates the DC-DC converter (battery).
+	# Since the TG788 work the three voice kmods AUTOLOAD at boot, so
+	# si3226x is normally already loaded here, with the default
+	# enable_dcdc=0. The parameter cannot change at runtime: reload the SLIC
+	# (and the glue that holds it) whenever it disagrees with uci. That
+	# also powers the lines down if uci says 0 but something loaded it
+	# with 1.
+	local want=N
+	[ "$ENABLE_DCDC" = "1" ] && want=Y
+	if modloaded si3226x && [ "$(dcdc_param)" != "$want" ]; then
+		logger -t voip "si3226x loaded with enable_dcdc=$(dcdc_param), uci wants $want: reloading"
+		modloaded bcm63xx_voice_dahdi && rmmod bcm63xx_voice_dahdi
+		rmmod si3226x || { logger -t voip "FATAL: cannot unload si3226x"; return 1; }
+	fi
+	# insmod, not modprobe: OpenWrt's (ubox) modprobe ignores module
+	# arguments, so "modprobe si3226x enable_dcdc=1" silently loads with 0.
+	if ! modloaded si3226x; then
+		insmod si3226x enable_dcdc="$ENABLE_DCDC" || { logger -t voip "FATAL: si3226x load failed"; return 1; }
+	fi
+
+	if [ "$ENABLE_DCDC" != "1" ]; then
+		logger -t voip "VBAT GATED (enable_dcdc=0): SLIC up and verified, converter OFF, lines dead."
+		logger -t voip "Finish the power-up checklist in docs/README.md#voice-slic-pcm-dahdi, then:"
+		logger -t voip "  uci set voip.main.enable_dcdc=1; uci commit voip; /etc/init.d/voip restart"
+		return 0
+	fi
+
+	# 3. DAHDI core + our span glue (modprobe pulls kmod-dahdi as a dep).
+	if ! modloaded dahdi; then
+		modprobe dahdi || { logger -t voip "FATAL: dahdi load failed"; return 1; }
+	fi
+	# autoloaded at boot before VBAT was on, the glue refused to probe:
+	# reload it now that the SLIC lines are up
+	if modloaded bcm63xx_voice_dahdi && ! glue_bound; then
+		rmmod bcm63xx_voice_dahdi
+	fi
+	if ! modloaded bcm63xx_voice_dahdi; then
+		modprobe bcm63xx-voice-dahdi || { logger -t voip "FATAL: bcm63xx-voice-dahdi load failed (SLIC lines not ready?)"; return 1; }
+	fi
+	glue_bound || { logger -t voip "FATAL: DAHDI span not registered (dmesg: bcm63xx-fxs-dahdi)"; return 1; }
+
+	# 4. Program the span (channels, signalling, echo, ETSI zone).
+	if command -v dahdi_cfg >/dev/null 2>&1; then
+		if dahdi_cfg -c "$SYSCONF" >/dev/null 2>&1; then
+			logger -t voip "dahdi_cfg applied ($SYSCONF)"
+		else
+			logger -t voip "WARN: dahdi_cfg reported errors; run 'dahdi_cfg -c $SYSCONF -vvv' to see them"
+		fi
+	else
+		logger -t voip "WARN: dahdi_cfg not found (install dahdi-cfg)"
+	fi
+
+	# 5. Asterisk — started here so it always comes up after the span exists.
+	if [ "$MANAGE_AST" = "1" ] && [ -x /etc/init.d/asterisk ]; then
+		/etc/init.d/asterisk restart
+	fi
+	logger -t voip "FXS phone stack up"
+}
+
+stop() {
+	load_cfg
+	[ "$MANAGE_AST" = "1" ] && [ -x /etc/init.d/asterisk ] && /etc/init.d/asterisk stop
+
+	# Unload in reverse. bcm63xx-voice-dahdi's .remove() powers the converter
+	# down the stock way (LINEFEED open -> PowerDownConverter) and asserts the
+	# SLIC reset, so the lines are safe before si3226x goes.
+	modloaded bcm63xx_voice_dahdi && rmmod bcm63xx_voice_dahdi
+	modloaded si3226x            && rmmod si3226x
+	modloaded bcm63268_pcm       && rmmod bcm63268_pcm
+	logger -t voip "FXS phone stack down (converter off, SLIC in reset)"
+}
+
+restart() {
+	stop
+	start
+}

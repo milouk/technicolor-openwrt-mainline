@@ -1,0 +1,1144 @@
+diff --color -ruN pa/b43-next/phy_n.c pb/b43-next/phy_n.c
+--- a/b43-next/phy_n.c	2026-11-15 12:20:52
++++ b/b43-next/phy_n.c	2026-11-15 12:20:52
+@@ -721,6 +721,21 @@
+ 
+ 	b43_radio_2057_chantab_upload(dev, tabent_r7, tabent_r7_2g);
+ 
++	if (dev->dev->chip_id == 0x6362 &&
++	    phy->rev == 8 && phy->radio_rev == 12 &&
++	    b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
++		/*
++		 * BCM6362/N-PHY8/radio2057-rev12 channel setup recovered
++		 * directly from the shipped TD-W9970 v3 wl RAM images.
++		 * The vendor channel table is uploaded first, then these PLL
++		 * values are overridden before VCO calibration.
++		 */
++		b43_radio_write(dev, R2057_RFPLL_LOOPFILTER_R1, 0x0c);
++		b43_radio_write(dev, R2057_CP_KPD_IDAC, 0x30);
++		b43_radio_write(dev, R2057_RFPLL_LOOPFILTER_C2, 0x0c);
++		b43_radio_write(dev, R2057_RFPLL_LOOPFILTER_C1, 0x0c);
++	}
++
+ 	switch (phy->radio_rev) {
+ 	case 0 ... 4:
+ 	case 6:
+@@ -773,6 +788,26 @@
+ 				txmix2g_tune_boost_pu = 0x0041;
+ 				/* TODO */
+ 				break;
++			case 12:
++				if (dev->dev->chip_id == 0x6362 && phy->rev == 8) {
++					/*
++					 * Shipped TD-W9970 v3 channel setup overrides
++					 * the rev12 table values before VCO calibration.
++					 */
++					b43_radio_write(dev,
++						R2057_TXMIX2G_TUNE_BOOST_PU_CORE0,
++						0x41);
++					b43_radio_write(dev,
++						R2057_TXMIX2G_TUNE_BOOST_PU_CORE1,
++						0x41);
++					b43_radio_write(dev,
++						R2057_PAD2G_TUNE_PUS_CORE0,
++						b43_is_40mhz(dev) ? 0x03 : 0x43);
++					b43_radio_write(dev,
++						R2057_PAD2G_TUNE_PUS_CORE1,
++						b43_is_40mhz(dev) ? 0x03 : 0x23);
++				}
++				break;
+ 			case 14:
+ 				txmix2g_tune_boost_pu = 0x21;
+ 				pad2g_tune_pus = 0x23;
+@@ -2478,9 +2513,67 @@
+ 	/* TODO */
+ }
+ 
++/*
++ * TD-W9970 v3 production state shared by the validated rev12 helpers below.
++ * The validated operating point uses only the two rev12 gain-control
++ * blocks corresponding to the historical 0x0c baseline; apply them directly
++ * at the normal N-PHY gain-workaround lifecycle.
++ */
++static struct b43_wldev *b43_w9970_rev12_runtime_dev;
++
++static bool b43_nphy_w9970_rev12(struct b43_wldev *dev)
++{
++	return dev->dev->chip_id == 0x6362 &&
++	       dev->dev->core_rev == 22 &&
++	       dev->phy.type == B43_PHYTYPE_N &&
++	       dev->phy.rev == 8 &&
++	       dev->phy.radio_ver == 0x2057 &&
++	       dev->phy.radio_rev == 12;
++}
++
++static void b43_nphy_gain_ctl_workarounds_w9970_rev12(
++	struct b43_wldev *dev)
++{
++	const struct ssbn_sprom *sprom = dev->dev->bus_sprom;
++	static const u16 clip_037[] = {
++		0x0068, 0x0068, 0x0070, 0x0070,
++		0x0070, 0x0070, 0x0070, 0x0070,
++	};
++	static const u16 clip_038[] = {
++		0x0008, 0x0018, 0x0018, 0x0118,
++		0x0218, 0x0318, 0x0418, 0x0518,
++	};
++	static const u16 clip_169[] = {
++		0x1202, 0x1502, 0x1902, 0x1c02,
++		0x1f02, 0x2202, 0x2502, 0x2802,
++	};
++	u8 tr_iso = sprom->fem.ghz2.tr_iso;
++
++	WRITE_ONCE(b43_w9970_rev12_runtime_dev, dev);
++
++	if (tr_iso >= ARRAY_SIZE(clip_037))
++		tr_iso = 2;
++
++	/* Accepted tr_iso-dependent clip-threshold block. */
++	b43_phy_write(dev, B43_PHY_N(0x037), clip_037[tr_iso]);
++	b43_phy_write(dev, B43_PHY_N(0x2ad), clip_037[tr_iso]);
++	b43_phy_write(dev, B43_PHY_N(0x038), clip_038[tr_iso]);
++	b43_phy_write(dev, B43_PHY_N(0x2ae), clip_038[tr_iso]);
++	b43_phy_write(dev, B43_PHY_N(0x169), clip_169[tr_iso]);
++
++	/* Accepted post-table threshold/register block. */
++	b43_phy_write(dev, B43_PHY_N(0x02b), 0x00e8);
++	b43_phy_write(dev, B43_PHY_N(0x041), 0x00e8);
++	b43_phy_maskset(dev, B43_PHY_N(0x300), 0xffc0, 0x0016);
++	b43_phy_maskset(dev, B43_PHY_N(0x301), 0xffc0, 0x0016);
++}
++
+ static void b43_nphy_gain_ctl_workarounds_rev7(struct b43_wldev *dev)
+ {
+-	/* TODO - should depend on phy->rev */
++	if (b43_nphy_w9970_rev12(dev) &&
++	    b43_current_band(dev->wl) == NL80211_BAND_2GHZ &&
++	    !b43_is_40mhz(dev))
++		b43_nphy_gain_ctl_workarounds_w9970_rev12(dev);
+ }
+ 
+ static void b43_nphy_gain_ctl_workarounds_rev3(struct b43_wldev *dev)
+@@ -2858,6 +2951,31 @@
+ 
+ 			rccal_ovrd = true;
+ 			break;
++		case 12:
++			/*
++			 * radio2057 rev12 RCCAL/RX2TX LUT setup recovered
++			 * directly from the shipped TD-W9970 v3 wl RAM image.
++			 */
++			for (core = 0; core < 2; core++) {
++				bcap_val_11b[core] = bcap_val;
++				scap_val_11b[core] = scap_val;
++				lpf_ofdm_20mhz[core] = 4;
++
++				if (ghz2) {
++					bcap_val_11n_20[core] = 0xc;
++					scap_val_11n_20[core] = 0xc;
++					bcap_val_11n_40[core] = bcap_val;
++					scap_val_11n_40[core] = scap_val;
++				} else {
++					bcap_val_11n_20[core] = bcap_val - 2;
++					scap_val_11n_20[core] = scap_val - 1;
++					bcap_val_11n_40[core] = bcap_val - 6;
++					scap_val_11n_40[core] = scap_val - 5;
++				}
++			}
++
++			rccal_ovrd = true;
++			break;
+ 		case 14:
+ 			for (core = 0; core < 2; core++) {
+ 				bcap_val_11b[core] = bcap_val;
+@@ -3033,6 +3151,32 @@
+ 					b43_radio_write(dev, 0xE8, 0x16);
+ 				}
+ 				break;
++			case 12:
++				/*
++				 * BCM6362 / N-PHY8 / radio2057 rev12 shipped wl
++				 * 2.4 GHz IPA workaround.  These values come from the
++				 * active TD-W9970 v3 runtime driver, not the GPL object.
++				 */
++				b43_radio_write(dev,
++						R2057_PAD2G_TUNE_PUS_CORE0, 0x23);
++				b43_radio_write(dev,
++						R2057_PAD2G_TUNE_PUS_CORE1, 0x23);
++
++				for (core = 0; core < 2; core++) {
++					int o = core ? 0x85 : 0;
++
++					b43_radio_write(dev,
++						o + R2057_IPA2G_BIAS_FILTER_CORE0,
++						0xff);
++					b43_radio_write(dev,
++						o + R2057_BACKUP1_CORE0, 0x10);
++					b43_radio_write(dev,
++						o + R2057_TXMIX2G_TUNE_BOOST_PU_CORE0,
++						b43_is_40mhz(dev) ? 0x41 : 0x01);
++					b43_radio_write(dev,
++						o + R2057_IPA2G_IMAIN_CORE0, 0x1e);
++				}
++				break;
+ 			case 14:
+ 				for (core = 0; core < 2; core++) {
+ 					int o = core ? 0x85 : 0;
+@@ -3121,18 +3265,70 @@
+ 	noise_tbl[1] = b43_is_40mhz(dev) ? 0x14D : 0x18D;
+ 	b43_ntab_write_bulk(dev, B43_NTAB32(16, 0x7E), 2, noise_tbl);
+ 
++	if (dev->dev->chip_id == 0x6362 &&
++	    phy->rev == 8 && phy->radio_rev == 12 &&
++	    b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
++		/*
++		 * BCM6362/N-PHY8/radio2057-rev12 2.4 GHz CRS setup
++		 * recovered directly from the shipped TD-W9970 v3 wl RAM
++		 * image. Stock applies this immediately before gain-control
++		 * workarounds.
++		 */
++		b43_phy_mask(dev, B43_NPHY_CRSCTL_U, ~0x0020);
++		b43_phy_mask(dev, B43_NPHY_CRSCTL_L, ~0x0020);
++		b43_phy_maskset(dev, B43_NPHY_CRSTHRES_2U, 0xff00,
++				0x0055);
++		b43_phy_maskset(dev, B43_NPHY_CRSTHRES_2L, 0xff00,
++				0x0055);
++
++		/*
++		 * Complete the remaining operations from the same shipped
++		 * 16-entry BCM6362 2.4 GHz PHY workaround script.
++		 */
++		b43_phy_set(dev, B43_NPHY_AFECTL_C1, 0x0004);
++		b43_phy_set(dev, B43_NPHY_AFECTL_C2, 0x0004);
++		b43_phy_set(dev, B43_NPHY_AFECTL_C1, 0x0008);
++		b43_phy_set(dev, B43_NPHY_AFECTL_C2, 0x0008);
++		b43_phy_set(dev, B43_NPHY_AFECTL_C1, 0x0040);
++		b43_phy_set(dev, B43_NPHY_AFECTL_C2, 0x0040);
++		b43_phy_mask(dev, B43_NPHY_AFECTL_C1, ~0x0080);
++		b43_phy_mask(dev, B43_NPHY_AFECTL_C2, ~0x0080);
++
++		b43_phy_write(dev, B43_NPHY_ED_CRS40ASSERTTHRESH0, 0x03eb);
++		b43_phy_write(dev, B43_NPHY_ED_CRS40ASSERTTHRESH1, 0x03eb);
++		b43_phy_write(dev, B43_NPHY_ED_CRS40DEASSERTTHRESH0, 0x0341);
++		b43_phy_write(dev, B43_NPHY_ED_CRS40DEASSERTTHRESH1, 0x0341);
++	}
++
+ 	b43_nphy_gain_ctl_workarounds(dev);
+ 
+-	/* TODO
+-	b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x08), 4,
+-			    aux_adc_vmid_rev7_core0);
+-	b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x18), 4,
+-			    aux_adc_vmid_rev7_core1);
+-	b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x0C), 4,
+-			    aux_adc_gain_rev7);
+-	b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x1C), 4,
+-			    aux_adc_gain_rev7);
+-	*/
++	if (phy->radio_rev == 12 &&
++	    b43_current_band(dev->wl) == NL80211_BAND_2GHZ) {
++		/*
++		 * radio2057 rev12 auxiliary ADC VMID/gain tables recovered
++		 * directly from the shipped TD-W9970 v3 wl RAM image.
++		 * Stock starts from the rev7 defaults and replaces element 3
++		 * with the rev12 2.4 GHz values before writing table 8.
++		 */
++		static const u16 aux_adc_vmid_core0[4] = {
++			0x8e, 0x96, 0x96, 0x8b,
++		};
++		static const u16 aux_adc_vmid_core1[4] = {
++			0x8f, 0x9f, 0x9f, 0x96,
++		};
++		static const u16 aux_adc_gain[4] = {
++			0x02, 0x02, 0x02, 0x00,
++		};
++
++		b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x08), 4,
++				    aux_adc_vmid_core0);
++		b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x18), 4,
++				    aux_adc_vmid_core1);
++		b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x0c), 4,
++				    aux_adc_gain);
++		b43_ntab_write_bulk(dev, B43_NTAB16(8, 0x1c), 4,
++				    aux_adc_gain);
++	}
+ }
+ 
+ static void b43_nphy_workarounds_rev3plus(struct b43_wldev *dev)
+@@ -3930,6 +4126,10 @@
+ {
+ 	struct b43_phy *phy = &dev->phy;
+ 	struct b43_phy_n *nphy = dev->phy.n;
++	bool rev12_w9970_idle_tssi;
++	u16 rev12_tssig[2] = { };
++	u16 r;
++	int core;
+ 
+ 	u32 tmp;
+ 	s32 rssi[4] = { };
+@@ -3937,9 +4137,50 @@
+ 	if (phy->chandef->chan->flags & IEEE80211_CHAN_NO_IR)
+ 		return;
+ 
++	/*
++	 * The shipped TD-W9970 v3 radio2057-rev12 idle-TSSI path has a
++	 * second, radio2057-specific preparation step after the generic IPA
++	 * internal-TSSI setup. For this exact BCM6362/N-PHY8/2.4 GHz/20 MHz
++	 * path it preserves the pre-existing per-core TSSIG values, changes
++	 * TX_SSI_MUX from the generic 0x0e state to 0x11, and powers the
++	 * radio2057 IQ-test selector before the idle-TSSI tone/measurement.
++	 *
++	 * Current b43's generic rev7+ IPA helper writes TSSIG=1 on PHY8 and
++	 * leaves TX_SSI_MUX=0x0e, so save TSSIG before that helper and apply
++	 * the shipped radio2057 final preparation immediately afterwards.
++	 */
++	rev12_w9970_idle_tssi =
++		dev->dev->chip_id == 0x6362 &&
++		phy->rev == 8 &&
++		phy->radio_rev == 12 &&
++		b43_current_band(dev->wl) == NL80211_BAND_2GHZ &&
++		!b43_is_40mhz(dev) &&
++		b43_nphy_ipa(dev);
++
++	if (rev12_w9970_idle_tssi) {
++		for (core = 0; core < 2; core++) {
++			r = core ? 0x20 : 0;
++			rev12_tssig[core] =
++				b43_radio_read(dev, r + R2057_TX0_TSSIG);
++		}
++	}
++
+ 	if (b43_nphy_ipa(dev))
+ 		b43_nphy_ipa_internal_tssi_setup(dev);
+ 
++	if (rev12_w9970_idle_tssi) {
++		for (core = 0; core < 2; core++) {
++			r = core ? 0x20 : 0;
++			b43_radio_write(dev, r + R2057_TX0_TSSIG,
++					rev12_tssig[core]);
++			b43_radio_write(dev, r + R2057_TX0_TX_SSI_MUX, 0x11);
++		}
++		b43_radio_write(dev, R2057_IQTEST_SEL_PU, 0x01);
++		b43info(dev->wl,
++			"rev12 idle-TSSI stock prep: tssig=0x%02x/0x%02x mux=0x11 iqtest=0x01\n",
++			rev12_tssig[0], rev12_tssig[1]);
++	}
++
+ 	if (phy->rev >= 19)
+ 		b43_nphy_rf_ctl_override_rev19(dev, 0x1000, 0, 3, false, 0);
+ 	else if (phy->rev >= 7)
+@@ -4226,8 +4467,16 @@
+ 		rf_pwr_offset_table = b43_ntab_get_rf_pwr_offset_table(dev);
+ 		if (!rf_pwr_offset_table)
+ 			return;
+-		/* TODO: Enable this once we have gains configured */
+-		return;
++
++		/*
++		 * The shipped W9970 rev12 path uploads RF power offsets at
++		 * gain-table initialization, before later TX calibration/TPC.
++		 * Retain generic rev7+ TODO behavior everywhere else.
++		 */
++		if (!(b43_nphy_w9970_rev12(dev) &&
++		      b43_current_band(dev->wl) == NL80211_BAND_2GHZ &&
++		      !b43_is_40mhz(dev) && b43_nphy_ipa(dev)))
++			return;
+ 	}
+ 
+ 	for (i = 0; i < 128; i++) {
+@@ -4649,6 +4898,546 @@
+ }
+ 
+ /*
++ * TD-W9970 v3 accepted rev12 production controls.
++ *
++ * The manual callbacks retain the validated A/B/rollback surface.  The
++ * production lifecycle helper below reuses these same apply primitives after
++ * ordinary channel/final-power configuration, preserving the accepted final
++ * state: stockcal 7 -> TABLE 1 -> COMMON 1 -> PAPD 2.
++ */
++static bool b43_nphy_w9970_rev12_runtime_ready(struct b43_wldev *dev,
++					       bool channel11)
++{
++	return dev == READ_ONCE(b43_w9970_rev12_runtime_dev) &&
++	       b43_status(dev) == B43_STAT_STARTED &&
++	       b43_nphy_w9970_rev12(dev) &&
++	       b43_current_band(dev->wl) == NL80211_BAND_2GHZ &&
++	       !b43_is_40mhz(dev) &&
++	       (!channel11 || dev->phy.channel == 11);
++}
++
++static int rev12_nphy_pwrtable_test;
++
++/* Caller owns MAC quiescence. */
++static u8 b43_nphy_rev12_pwrtable_apply(struct b43_wldev *dev, bool adjusted)
++{
++	struct b43_phy_n *nphy = dev->phy.n;
++	struct b43_ppr *ppr = &nphy->tx_pwr_max_ppr;
++	u8 max_qdb = b43_ppr_get_max(ppr);
++	u8 i;
++
++	for (i = 0; i < 12; i++)
++		nphy->tx_power_offset[i] = 0;
++	for (i = 44; i < 52; i++)
++		nphy->tx_power_offset[i] = 0;
++
++	if (adjusted) {
++		for (i = 0; i < 4; i++)
++			nphy->tx_power_offset[i] =
++				max_qdb > b43_ppr_get_cck(ppr, i) ?
++				max_qdb - b43_ppr_get_cck(ppr, i) : 0;
++		for (i = 0; i < 8; i++)
++			nphy->tx_power_offset[4 + i] =
++				max_qdb > b43_ppr_get_ofdm(ppr, B43_PPR_BW_20, B43_PPR_SISO, i) ?
++				max_qdb - b43_ppr_get_ofdm(ppr, B43_PPR_BW_20, B43_PPR_SISO, i) : 0;
++		for (i = 0; i < 8; i++)
++			nphy->tx_power_offset[44 + i] =
++				max_qdb > b43_ppr_get_mcs(ppr, B43_PPR_BW_20, B43_PPR_SDM, i) ?
++				max_qdb - b43_ppr_get_mcs(ppr, B43_PPR_BW_20, B43_PPR_SDM, i) : 0;
++	}
++
++	b43_nphy_tx_prepare_adjusted_power_table(dev);
++	b43_ntab_write_bulk(dev, B43_NTAB16(26, 64), 84,
++			    nphy->adj_pwr_tbl);
++	b43_ntab_write_bulk(dev, B43_NTAB16(27, 64), 84,
++			    nphy->adj_pwr_tbl);
++	rev12_nphy_pwrtable_test = adjusted ? 1 : 0;
++
++	return max_qdb;
++}
++
++static int rev12_nphy_pwrtable_test_set(const char *val,
++					const struct kernel_param *kp)
++{
++	struct b43_wldev *dev;
++	u8 max_qdb;
++	int request;
++	int err;
++
++	err = kstrtoint(val, 0, &request);
++	if (err)
++		return err;
++	if (request != 0 && request != 1)
++		return -EINVAL;
++
++	dev = READ_ONCE(b43_w9970_rev12_runtime_dev);
++	if (!dev)
++		return -ENODEV;
++
++	mutex_lock(&dev->wl->mutex);
++	if (!b43_nphy_w9970_rev12_runtime_ready(dev, false)) {
++		err = -ENODEV;
++		goto out_unlock;
++	}
++
++	b43_mac_suspend(dev);
++	max_qdb = b43_nphy_rev12_pwrtable_apply(dev, request == 1);
++	b43_mac_enable(dev);
++
++	b43info(dev->wl, "W9970 production TABLE=%d max_qdb=%u\n",
++		request, max_qdb);
++	err = 0;
++
++out_unlock:
++	mutex_unlock(&dev->wl->mutex);
++	return err;
++}
++
++static const struct kernel_param_ops rev12_nphy_pwrtable_test_ops = {
++	.set = rev12_nphy_pwrtable_test_set,
++	.get = param_get_int,
++};
++
++module_param_cb(rev12_nphy_pwrtable_test,
++		&rev12_nphy_pwrtable_test_ops,
++		&rev12_nphy_pwrtable_test, 0644);
++MODULE_PARM_DESC(rev12_nphy_pwrtable_test,
++	"TD-W9970 staged adjusted-power table (0=clear, 1=accepted PPR-derived state)");
++
++static int rev12_common_backoff_test;
++
++/* Caller owns MAC quiescence. */
++static u8 b43_nphy_rev12_common_backoff_apply(struct b43_wldev *dev,
++					      bool stock_backoff)
++{
++	struct b43_phy *phy = &dev->phy;
++	struct b43_phy_n *nphy = phy->n;
++	struct b43_ppr *ppr = &nphy->tx_pwr_max_ppr;
++	const struct ssbn_sprom *sprom = dev->dev->bus_sprom;
++	u8 max;
++	bool txpwrctrl = nphy->txpwrctrl;
++
++	b43_ppr_clear(ppr);
++	if (sprom->revision >= 9)
++		b43_ppr_load_sprom_r9(ppr, sprom, B43_BAND_2G, 0x3);
++	else
++		b43_ppr_load_sprom_r8(ppr, sprom, B43_BAND_2G, 0x3,
++				      phy->rev >= 3);
++	max = INT_TO_Q52(phy->chandef->chan->max_power);
++	if (phy->desired_txpower)
++		max = min_t(u8, max, INT_TO_Q52(phy->desired_txpower));
++	b43_ppr_apply_max(ppr, max);
++	if (stock_backoff)
++		b43_ppr_add(ppr, -6);
++	b43_ppr_apply_min(ppr, INT_TO_Q52(8));
++
++	b43_nphy_tx_power_ctl_setup(dev);
++	b43_nphy_tx_power_ctrl(dev, txpwrctrl);
++	rev12_common_backoff_test = stock_backoff ? 1 : 0;
++
++	return b43_ppr_get_max(ppr);
++}
++
++static int rev12_common_backoff_test_set(const char *val,
++					 const struct kernel_param *kp)
++{
++	struct b43_wldev *dev;
++	u8 max_qdb;
++	int request;
++	int err;
++
++	err = kstrtoint(val, 0, &request);
++	if (err)
++		return err;
++	if (request != 0 && request != 1)
++		return -EINVAL;
++
++	dev = READ_ONCE(b43_w9970_rev12_runtime_dev);
++	if (!dev)
++		return -ENODEV;
++
++	mutex_lock(&dev->wl->mutex);
++	if (!b43_nphy_w9970_rev12_runtime_ready(dev, false)) {
++		err = -ENODEV;
++		goto out_unlock;
++	}
++
++	b43_mac_suspend(dev);
++	max_qdb = b43_nphy_rev12_common_backoff_apply(dev, request == 1);
++	b43_mac_enable(dev);
++
++	b43info(dev->wl, "W9970 production COMMON=%d max_qdb=%u\n",
++		request, max_qdb);
++	err = 0;
++
++out_unlock:
++	mutex_unlock(&dev->wl->mutex);
++	return err;
++}
++
++static const struct kernel_param_ops rev12_common_backoff_test_ops = {
++	.set = rev12_common_backoff_test_set,
++	.get = param_get_int,
++};
++
++module_param_cb(rev12_common_backoff_test,
++		&rev12_common_backoff_test_ops,
++		&rev12_common_backoff_test, 0644);
++MODULE_PARM_DESC(rev12_common_backoff_test,
++	"TD-W9970 staged common TX-power target (0=b43, 1=accepted -6 qdB)");
++
++static int rev12_stock_cal_diag;
++static bool rev12_stock_cal_saved;
++static u16 rev12_stock_cal_base_txiq[4];
++static u16 rev12_stock_cal_base_radio[8];
++static u16 rev12_stock_cal_base_bbmult;
++
++static const u16 rev12_stock_cal_txiq[4] = {
++	0x000e, 0x0002, 0x0009, 0xfffa,
++};
++
++static const u16 rev12_stock_cal_radio[8] = {
++	0x0088, 0x0097, 0x0096, 0x0079,
++	0x0087, 0x0087, 0x0097, 0x0078,
++};
++
++static void b43_nphy_rev12_stock_cal_capture(struct b43_wldev *dev)
++{
++	b43_ntab_read_bulk(dev, B43_NTAB16(15, 80), 4,
++			   rev12_stock_cal_base_txiq);
++	rev12_stock_cal_base_bbmult =
++		b43_ntab_read(dev, B43_NTAB16(15, 87));
++
++	rev12_stock_cal_base_radio[0] =
++		b43_radio_read(dev, R2057_TX0_LOFT_FINE_I);
++	rev12_stock_cal_base_radio[1] =
++		b43_radio_read(dev, R2057_TX0_LOFT_FINE_Q);
++	rev12_stock_cal_base_radio[2] =
++		b43_radio_read(dev, R2057_TX0_LOFT_COARSE_I);
++	rev12_stock_cal_base_radio[3] =
++		b43_radio_read(dev, R2057_TX0_LOFT_COARSE_Q);
++	rev12_stock_cal_base_radio[4] =
++		b43_radio_read(dev, R2057_TX1_LOFT_FINE_I);
++	rev12_stock_cal_base_radio[5] =
++		b43_radio_read(dev, R2057_TX1_LOFT_FINE_Q);
++	rev12_stock_cal_base_radio[6] =
++		b43_radio_read(dev, R2057_TX1_LOFT_COARSE_I);
++	rev12_stock_cal_base_radio[7] =
++		b43_radio_read(dev, R2057_TX1_LOFT_COARSE_Q);
++	rev12_stock_cal_saved = true;
++}
++
++static void b43_nphy_rev12_stock_cal_apply(struct b43_wldev *dev,
++					   bool stock)
++{
++	u16 txiq[4];
++	u16 radio[8];
++	u16 bbmult;
++	u16 current_txiq[4];
++	u16 current_radio[8];
++	u16 current_bbmult;
++	bool txiq_changed = false;
++	bool radio_changed = false;
++	bool bbmult_changed;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(txiq); i++)
++		txiq[i] = stock ? rev12_stock_cal_txiq[i] :
++				  rev12_stock_cal_base_txiq[i];
++	for (i = 0; i < ARRAY_SIZE(radio); i++)
++		radio[i] = stock ? rev12_stock_cal_radio[i] :
++				   rev12_stock_cal_base_radio[i];
++	bbmult = stock ? 0x2e29 : rev12_stock_cal_base_bbmult;
++
++	b43_ntab_read_bulk(dev, B43_NTAB16(15, 80), 4, current_txiq);
++	current_bbmult = b43_ntab_read(dev, B43_NTAB16(15, 87));
++	current_radio[0] = b43_radio_read(dev, R2057_TX0_LOFT_FINE_I);
++	current_radio[1] = b43_radio_read(dev, R2057_TX0_LOFT_FINE_Q);
++	current_radio[2] = b43_radio_read(dev, R2057_TX0_LOFT_COARSE_I);
++	current_radio[3] = b43_radio_read(dev, R2057_TX0_LOFT_COARSE_Q);
++	current_radio[4] = b43_radio_read(dev, R2057_TX1_LOFT_FINE_I);
++	current_radio[5] = b43_radio_read(dev, R2057_TX1_LOFT_FINE_Q);
++	current_radio[6] = b43_radio_read(dev, R2057_TX1_LOFT_COARSE_I);
++	current_radio[7] = b43_radio_read(dev, R2057_TX1_LOFT_COARSE_Q);
++
++	for (i = 0; i < ARRAY_SIZE(txiq); i++)
++		if (current_txiq[i] != txiq[i])
++			txiq_changed = true;
++	for (i = 0; i < ARRAY_SIZE(radio); i++)
++		if (current_radio[i] != radio[i])
++			radio_changed = true;
++	bbmult_changed = current_bbmult != bbmult;
++
++	if (txiq_changed) {
++		b43_ntab_write_bulk(dev, B43_NTAB16(15, 80), 4, txiq);
++		b43_nphy_tx_pwr_ctrl_coef_setup(dev);
++	}
++
++	if (radio_changed) {
++		b43_radio_write(dev, R2057_TX0_LOFT_FINE_I, radio[0]);
++		b43_radio_write(dev, R2057_TX0_LOFT_FINE_Q, radio[1]);
++		b43_radio_write(dev, R2057_TX0_LOFT_COARSE_I, radio[2]);
++		b43_radio_write(dev, R2057_TX0_LOFT_COARSE_Q, radio[3]);
++		b43_radio_write(dev, R2057_TX1_LOFT_FINE_I, radio[4]);
++		b43_radio_write(dev, R2057_TX1_LOFT_FINE_Q, radio[5]);
++		b43_radio_write(dev, R2057_TX1_LOFT_COARSE_I, radio[6]);
++		b43_radio_write(dev, R2057_TX1_LOFT_COARSE_Q, radio[7]);
++	}
++
++	if (bbmult_changed)
++		b43_ntab_write(dev, B43_NTAB16(15, 87), bbmult);
++}
++
++static int rev12_stock_cal_diag_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	struct b43_wldev *dev;
++	int request;
++	int err;
++
++	err = kstrtoint(val, 0, &request);
++	if (err)
++		return err;
++	if (request != 0 && request != 7 && request != 8)
++		return -EINVAL;
++
++	if (request == 0) {
++		rev12_stock_cal_diag = 0;
++		return 0;
++	}
++
++	dev = READ_ONCE(b43_w9970_rev12_runtime_dev);
++	if (!dev)
++		return -ENODEV;
++
++	mutex_lock(&dev->wl->mutex);
++	if (!b43_nphy_w9970_rev12_runtime_ready(dev, false)) {
++		err = -ENODEV;
++		goto out_unlock;
++	}
++
++	if (!rev12_stock_cal_saved)
++		b43_nphy_rev12_stock_cal_capture(dev);
++
++	b43_mac_suspend(dev);
++	b43_nphy_rev12_stock_cal_apply(dev, request == 7);
++	b43_mac_enable(dev);
++
++	rev12_stock_cal_diag = request;
++	b43info(dev->wl, "W9970 production stock calibration=%s\n",
++		request == 7 ? "stockcal7" : "restored");
++	err = 0;
++
++out_unlock:
++	mutex_unlock(&dev->wl->mutex);
++	return err;
++}
++
++static const struct kernel_param_ops rev12_stock_cal_diag_ops = {
++	.set = rev12_stock_cal_diag_set,
++	.get = param_get_int,
++};
++
++module_param_cb(rev12_stock_cal_diag,
++		&rev12_stock_cal_diag_ops,
++		&rev12_stock_cal_diag, 0644);
++MODULE_PARM_DESC(rev12_stock_cal_diag,
++	"TD-W9970 staged stock TX calibration (0=idle, 7=apply accepted state, 8=restore)");
++
++static int rev12_papd_stock_test;
++static bool rev12_papd_stock_saved;
++static u16 rev12_papd_saved_regs[14];
++static u32 rev12_papd_saved_t31[64];
++static u32 rev12_papd_saved_t32[64];
++static u32 rev12_papd_saved_t33[64];
++static u32 rev12_papd_saved_t34[64];
++
++static const u16 rev12_papd_reg_ids[14] = {
++	B43_NPHY_PAPD_EN0, B43_NPHY_EPS_TABLE_ADJ0,
++	B43_NPHY_EPS_OVERRIDEI_0, B43_NPHY_EPS_OVERRIDEQ_0,
++	B43_NPHY_PAPD_EN1, B43_NPHY_EPS_TABLE_ADJ1,
++	B43_NPHY_EPS_OVERRIDEI_1, B43_NPHY_EPS_OVERRIDEQ_1,
++	B43_NPHY_PAPD_CAL_ADDRESS, B43_NPHY_PAPD_CAL_YREFEPSILON,
++	B43_NPHY_PAPD_CAL_SETTLE, B43_NPHY_PAPD_CAL_CORRELATE,
++	B43_NPHY_PAPD_CAL_SHIFTS0, B43_NPHY_PAPD_CAL_SHIFTS1,
++};
++
++static const u16 rev12_papd_stock_regs[14] = {
++	0x1cd9, 0xf988, 0x4000, 0x0000,
++	0x1c99, 0xfa08, 0x4000, 0x0000,
++	0x3f19, 0x0059, 0x0080, 0x0100,
++	0x0bb3, 0x0bb3,
++};
++
++static const u32 rev12_papd_stock_t31[64] = {
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00006045, 0x03fe203e,
++	0x0002e040, 0x03ff6046, 0x03fe803e, 0x03ffa03d,
++	0x03ff6043, 0x03fe403b, 0x03fda03a, 0x03fe4063,
++	0x03fba079, 0x03fc408f, 0x03fe00c8, 0x03fb80d2,
++	0x03fb60e0, 0x03fba107, 0x03fc411c, 0x03f8014d,
++	0x03fa2187, 0x03f70198, 0x03f681d1, 0x03f48221,
++	0x03f1e245, 0x03f002a5, 0x03ed22f7, 0x03ea2351,
++	0x03e6c3a3, 0x03e70436, 0x03e7e4b6, 0x03ea8561,
++	0x03f38684, 0x000087ab, 0x00110962, 0x00244b54,
++	0x00382e0b, 0x00472fff, 0x004c0fff, 0x0051efff,
++};
++
++static const u32 rev12_papd_stock_scale[64] = {
++	0x0ae2002f, 0x0a3b0032, 0x09a70035, 0x09220038,
++	0x0887003c, 0x081f003f, 0x07a20043, 0x07340047,
++	0x06d2004b, 0x067a004f, 0x06170054, 0x05bf0059,
++	0x0571005e, 0x051e0064, 0x04d3006a, 0x04910070,
++	0x044c0077, 0x040f007e, 0x03d90085, 0x03a1008d,
++	0x036f0095, 0x033d009e, 0x030b00a8, 0x02e000b2,
++	0x02b900bc, 0x029200c7, 0x026d00d3, 0x024900e0,
++	0x022900ed, 0x020a00fb, 0x01ec010a, 0x01d0011a,
++	0x01b7012a, 0x019e013c, 0x0187014f, 0x01720162,
++	0x015d0177, 0x0149018e, 0x013701a5, 0x012601be,
++	0x011501d9, 0x010501f5, 0x00f70212, 0x00e90232,
++	0x00dc0253, 0x00d00276, 0x00c4029c, 0x00b902c3,
++	0x00af02ed, 0x00a5031a, 0x009c0349, 0x0093037a,
++	0x008b03af, 0x008303e7, 0x007c0422, 0x00750461,
++	0x006e04a3, 0x006804ea, 0x00620534, 0x005d0583,
++	0x005805d7, 0x0053062f, 0x004e068d, 0x004a06f1,
++};
++
++static const u32 rev12_papd_stock_t33[64] = {
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x03fae03b, 0x0000c042,
++	0x03fde044, 0x03fd403f, 0x0000803e, 0x03fea033,
++	0x03fce038, 0x0001c04a, 0x03fd2048, 0x03fde082,
++	0x03fb00bf, 0x03f960b8, 0x03fca103, 0x03fda105,
++	0x03fd810f, 0x03fc4131, 0x03fe4169, 0x03fec17e,
++	0x0001219f, 0x0002a1d4, 0x00030212, 0x0002e240,
++	0x0005a28a, 0x000662dc, 0x0004c32b, 0x0007e3a5,
++	0x0009240f, 0x000f4484, 0x001684fa, 0x002505a0,
++	0x0038e66f, 0x00574756, 0x0088a8c3, 0x00b9aa50,
++	0x00f74cbc, 0x0146efff, 0x01622fff, 0x01738fff,
++};
++
++static void b43_nphy_rev12_papd_capture(struct b43_wldev *dev)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(rev12_papd_reg_ids); i++)
++		rev12_papd_saved_regs[i] =
++			b43_phy_read(dev, rev12_papd_reg_ids[i]);
++	b43_ntab_read_bulk(dev, B43_NTAB32(0x1f, 0), 64,
++			    rev12_papd_saved_t31);
++	b43_ntab_read_bulk(dev, B43_NTAB32(0x20, 0), 64,
++			    rev12_papd_saved_t32);
++	b43_ntab_read_bulk(dev, B43_NTAB32(0x21, 0), 64,
++			    rev12_papd_saved_t33);
++	b43_ntab_read_bulk(dev, B43_NTAB32(0x22, 0), 64,
++			    rev12_papd_saved_t34);
++	rev12_papd_stock_saved = true;
++}
++
++static void b43_nphy_rev12_papd_write_regs(struct b43_wldev *dev,
++					   const u16 *regs)
++{
++	int i;
++
++	b43_phy_mask(dev, B43_NPHY_PAPD_EN0, ~0x0001);
++	b43_phy_mask(dev, B43_NPHY_PAPD_EN1, ~0x0001);
++	for (i = 0; i < ARRAY_SIZE(rev12_papd_reg_ids); i++) {
++		if (i == 0 || i == 4)
++			continue;
++		b43_phy_write(dev, rev12_papd_reg_ids[i], regs[i]);
++	}
++}
++
++static void b43_nphy_rev12_papd_write_tables(struct b43_wldev *dev,
++					     const u32 *t31,
++					     const u32 *t32,
++					     const u32 *t33,
++					     const u32 *t34)
++{
++	b43_ntab_write_bulk(dev, B43_NTAB32(0x1f, 0), 64, t31);
++	b43_ntab_write_bulk(dev, B43_NTAB32(0x20, 0), 64, t32);
++	b43_ntab_write_bulk(dev, B43_NTAB32(0x21, 0), 64, t33);
++	b43_ntab_write_bulk(dev, B43_NTAB32(0x22, 0), 64, t34);
++}
++
++static void b43_nphy_rev12_papd_apply(struct b43_wldev *dev, bool stock)
++{
++	const u16 *regs = stock ? rev12_papd_stock_regs :
++				 rev12_papd_saved_regs;
++
++	b43_nphy_rev12_papd_write_regs(dev, regs);
++	if (stock)
++		b43_nphy_rev12_papd_write_tables(dev,
++			rev12_papd_stock_t31, rev12_papd_stock_scale,
++			rev12_papd_stock_t33, rev12_papd_stock_scale);
++	else
++		b43_nphy_rev12_papd_write_tables(dev,
++			rev12_papd_saved_t31, rev12_papd_saved_t32,
++			rev12_papd_saved_t33, rev12_papd_saved_t34);
++
++	b43_phy_write(dev, B43_NPHY_PAPD_EN0, regs[0]);
++	b43_phy_write(dev, B43_NPHY_PAPD_EN1, regs[4]);
++}
++
++static int rev12_papd_stock_test_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	struct b43_wldev *dev;
++	int request;
++	int err;
++
++	err = kstrtoint(val, 0, &request);
++	if (err)
++		return err;
++	if (request != 0 && request != 2)
++		return -EINVAL;
++
++	dev = READ_ONCE(b43_w9970_rev12_runtime_dev);
++	if (!dev)
++		return -ENODEV;
++
++	mutex_lock(&dev->wl->mutex);
++	if (!b43_nphy_w9970_rev12_runtime_ready(dev, true)) {
++		err = -ENODEV;
++		goto out_unlock;
++	}
++
++	b43_mac_suspend(dev);
++	if (!rev12_papd_stock_saved)
++		b43_nphy_rev12_papd_capture(dev);
++	b43_nphy_rev12_papd_apply(dev, request == 2);
++	b43_mac_enable(dev);
++
++	rev12_papd_stock_test = request;
++	b43info(dev->wl, "W9970 production PAPD=%d\n", request);
++	err = 0;
++
++out_unlock:
++	mutex_unlock(&dev->wl->mutex);
++	return err;
++}
++
++static const struct kernel_param_ops rev12_papd_stock_test_ops = {
++	.set = rev12_papd_stock_test_set,
++	.get = param_get_int,
++};
++
++module_param_cb(rev12_papd_stock_test, &rev12_papd_stock_test_ops,
++		&rev12_papd_stock_test, 0644);
++MODULE_PARM_DESC(rev12_papd_stock_test,
++	"TD-W9970 staged PAPD state (0=restore, 2=accepted stock tables+registers)");
++
++/*
+  * Restore RSSI Calibration
+  * https://bcm-v4.sipsolutions.net/802.11/PHY/N/RestoreRssiCal
+  */
+@@ -5031,7 +5820,14 @@
+ 		b43_phy_write(dev, B43_NPHY_RFCTL_INTC2, regs[8]);
+ 		b43_phy_write(dev, B43_NPHY_PAPD_EN0, regs[9]);
+ 		b43_phy_write(dev, B43_NPHY_PAPD_EN1, regs[10]);
++		if (dev->phy.rev >= 7 && dev->phy.rev < 19)
++			b43_nphy_rf_ctl_override_rev7(dev, 0x80, 0, 0,
++						      true, 1);
+ 		b43_nphy_reset_cca(dev);
++		if (dev->phy.rev >= 8 && dev->phy.rev < 19 &&
++		    dev->phy.n->use_int_tx_iq_lo_cal)
++			b43_nphy_rf_ctl_override_rev7(dev, 0x8, 0, 3,
++						      true, 0);
+ 	} else {
+ 		b43_phy_maskset(dev, B43_NPHY_AFECTL_C1, 0x0FFF, regs[0]);
+ 		b43_phy_maskset(dev, B43_NPHY_AFECTL_C2, 0x0FFF, regs[1]);
+diff --color -ruN pa/b43-next/radio_2057.c pb/b43-next/radio_2057.c
+--- a/b43-next/radio_2057.c	2026-11-15 12:20:52
++++ b/b43-next/radio_2057.c	2026-11-15 12:20:52
+@@ -180,6 +180,19 @@
+ 	{ 0x01c7, 0x0000 }, { 0x01c8, 0x0000 }, { 0x01c9, 0x0000 }, { 0x01ca, 0x0000 },
+ };
+ 
++/* radio 2057 rev 12 (BCM63168 integrated WLAN), from the TD-W9970 v3 port */
++static u16 r2057_rev12_init[][2] = {
++	{ 0x051, 0x70 }, { 0x059, 0x88 }, { 0x05c, 0x20 }, { 0x062, 0x33 },
++	{ 0x063, 0x0f }, { 0x064, 0x13 }, { 0x066, 0xee }, { 0x06e, 0x58 },
++	{ 0x075, 0x1a }, { 0x07b, 0x1a }, { 0x07c, 0x14 }, { 0x07d, 0xee },
++	{ 0x081, 0x01 }, { 0x091, 0x3f }, { 0x092, 0x36 }, { 0x0a1, 0x20 },
++	{ 0x0c9, 0x01 }, { 0x0d6, 0x70 }, { 0x0de, 0x88 }, { 0x0e1, 0x20 },
++	{ 0x0e8, 0x0f }, { 0x0e9, 0x13 }, { 0x0eb, 0xee }, { 0x0f3, 0x58 },
++	{ 0x0fa, 0x1a }, { 0x100, 0x1a }, { 0x101, 0x14 }, { 0x102, 0xee },
++	{ 0x14e, 0x01 }, { 0x17b, 0x02 }, { 0x19b, 0x02 }, { 0x1b7, 0x05 },
++	{ 0x1c2, 0xa0 },
++};
++
+ /* Extracted from MMIO dump of 6.30.223.141 */
+ static u16 r2057_rev9_init[][2] = {
+ 	{ 0x27, 0x1f }, { 0x28, 0x0a }, { 0x29, 0x2f }, { 0x42, 0x1f },
+@@ -547,7 +560,110 @@
+ 	}
+ };
+ 
++/* radio 2057 rev 12 (BCM63168 integrated WLAN), from the TD-W9970 v3 port */
++static const struct b43_nphy_chantabent_rev7_2g b43_nphy_chantab_phy_rev8_radio_rev12[] = {
++	{
++		.freq			= 2412,
++		RADIOREGS7_2G(0x48, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x6c,
++			      0x09, 0x0f, 0x06, 0x04, 0x31, 0x73, 0xf0, 0x31,
++			      0x73, 0xf0),
++		PHYREGS(0x03c9, 0x03c5, 0x03c1, 0x043a, 0x043f, 0x0443),
++	},
++	{
++		.freq			= 2417,
++		RADIOREGS7_2G(0x4b, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x71,
++			      0x09, 0x0f, 0x06, 0x04, 0x31, 0x73, 0xf0, 0x31,
++			      0x73, 0xf0),
++		PHYREGS(0x03cb, 0x03c7, 0x03c3, 0x0438, 0x043d, 0x0441),
++	},
++	{
++		.freq			= 2422,
++		RADIOREGS7_2G(0x4e, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x76,
++			      0x09, 0x0f, 0x06, 0x03, 0x31, 0x73, 0xe0, 0x31,
++			      0x73, 0xe0),
++		PHYREGS(0x03cd, 0x03c9, 0x03c5, 0x0436, 0x043a, 0x043f),
++	},
++	{
++		.freq			= 2427,
++		RADIOREGS7_2G(0x52, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x7b,
++			      0x09, 0x0f, 0x06, 0x03, 0x11, 0x63, 0xd0, 0x11,
++			      0x63, 0xd0),
++		PHYREGS(0x03cf, 0x03cb, 0x03c7, 0x0434, 0x0438, 0x043d),
++	},
++	{
++		.freq			= 2432,
++		RADIOREGS7_2G(0x55, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x80,
++			      0x09, 0x0f, 0x05, 0x03, 0x11, 0x63, 0xd0, 0x11,
++			      0x63, 0xd0),
++		PHYREGS(0x03d1, 0x03cd, 0x03c9, 0x0431, 0x0436, 0x043a),
++	},
++	{
++		.freq			= 2437,
++		RADIOREGS7_2G(0x58, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x85,
++			      0x09, 0x0f, 0x05, 0x02, 0x11, 0x63, 0xc0, 0x11,
++			      0x63, 0xc0),
++		PHYREGS(0x03d3, 0x03cf, 0x03cb, 0x042f, 0x0434, 0x0438),
++	},
++	{
++		.freq			= 2442,
++		RADIOREGS7_2G(0x5c, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x8a,
++			      0x09, 0x0f, 0x05, 0x02, 0x11, 0x53, 0xc0, 0x11,
++			      0x53, 0xc0),
++		PHYREGS(0x03d5, 0x03d1, 0x03cd, 0x042d, 0x0431, 0x0436),
++	},
++	{
++		.freq			= 2447,
++		RADIOREGS7_2G(0x5f, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x8f,
++			      0x09, 0x0f, 0x05, 0x02, 0x11, 0x53, 0xb0, 0x11,
++			      0x53, 0xb0),
++		PHYREGS(0x03d7, 0x03d3, 0x03cf, 0x042b, 0x042f, 0x0434),
++	},
++	{
++		.freq			= 2452,
++		RADIOREGS7_2G(0x62, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x94,
++			      0x09, 0x0f, 0x05, 0x02, 0x11, 0x53, 0xa0, 0x11,
++			      0x43, 0xa0),
++		PHYREGS(0x03d9, 0x03d5, 0x03d1, 0x0429, 0x042d, 0x0431),
++	},
++	{
++		.freq			= 2457,
++		RADIOREGS7_2G(0x66, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x99,
++			      0x09, 0x0f, 0x04, 0x01, 0x11, 0x43, 0x90, 0x11,
++			      0x43, 0x90),
++		PHYREGS(0x03db, 0x03d7, 0x03d3, 0x0427, 0x042b, 0x042f),
++	},
++	{
++		.freq			= 2462,
++		RADIOREGS7_2G(0x69, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0x9e,
++			      0x09, 0x0f, 0x04, 0x01, 0x11, 0x43, 0x80, 0x11,
++			      0x43, 0x80),
++		PHYREGS(0x03dd, 0x03d9, 0x03d5, 0x0424, 0x0429, 0x042d),
++	},
++	{
++		.freq			= 2467,
++		RADIOREGS7_2G(0x6c, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0xa3,
++			      0x09, 0x0f, 0x04, 0x01, 0x11, 0x43, 0x80, 0x11,
++			      0x33, 0x80),
++		PHYREGS(0x03df, 0x03db, 0x03d7, 0x0422, 0x0427, 0x042b),
++	},
++	{
++		.freq			= 2472,
++		RADIOREGS7_2G(0x70, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0xa8,
++			      0x09, 0x0f, 0x04, 0x01, 0x11, 0x43, 0x70, 0x11,
++			      0x33, 0x70),
++		PHYREGS(0x03e1, 0x03dd, 0x03d9, 0x0420, 0x0424, 0x0429),
++	},
++	{
++		.freq			= 2484,
++		RADIOREGS7_2G(0x78, 0x16, 0x30, 0x1b, 0x0a, 0x0a, 0x30, 0xb4,
++			      0x09, 0x0f, 0x03, 0x01, 0x11, 0x33, 0x60, 0x11,
++			      0x33, 0x60),
++		PHYREGS(0x03e6, 0x03e2, 0x03de, 0x041b, 0x041f, 0x0424),
++	}
++};
+ 
++
++
+ /* Extracted from MMIO dump of 6.30.223.141 */
+ static const struct b43_nphy_chantabent_rev7 b43_nphy_chantab_phy_rev16_radio_rev9[] = {
+ 	{
+@@ -734,6 +850,9 @@
+ 			/* BCM6362 single-die 2.4 GHz. */
+ 			table = r2057_rev8_init[0];
+ 			size = ARRAY_SIZE(r2057_rev8_init);
++		} else if (phy->radio_rev == 12) {
++			table = r2057_rev12_init[0];
++			size = ARRAY_SIZE(r2057_rev12_init);
+ 		}
+ 		break;
+ 	case 9:
+@@ -784,6 +903,9 @@
+ 		} else if (phy->radio_rev == 8) {
+ 			e_r7_2g = b43_nphy_chantab_phy_rev8_radio_rev8;
+ 			len = ARRAY_SIZE(b43_nphy_chantab_phy_rev8_radio_rev8);
++		} else if (phy->radio_rev == 12) {
++			e_r7_2g = b43_nphy_chantab_phy_rev8_radio_rev12;
++			len = ARRAY_SIZE(b43_nphy_chantab_phy_rev8_radio_rev12);
+ 		}
+ 		break;
+ 	case 16:
+diff --color -ruN pa/b43-next/tables_nphy.c pb/b43-next/tables_nphy.c
+--- a/b43-next/tables_nphy.c	2026-11-15 12:20:52
++++ b/b43-next/tables_nphy.c	2026-11-15 12:20:52
+@@ -2751,7 +2751,43 @@
+ 	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
+ };
+ 
++/* radio 2057 rev 12, from the TD-W9970 v3 port */
++static const u32 b43_ntab_tx_gain_ipa_2057_rev12_2g[] = {
++	0x40ff0031, 0x40f70030, 0x40ef002f, 0x40e7002f,
++	0x40df002e, 0x40d7002e, 0x40cf002e, 0x40c7002e,
++	0x40bf002e, 0x40b7002e, 0x40af002e, 0x40a7002e,
++	0x409f002e, 0x4097002f, 0x408f0030, 0x40870031,
++	0x4087002e, 0x4087002c, 0x40870029, 0x407f002c,
++	0x4077002d, 0x406f002e, 0x40670030, 0x4067002d,
++	0x405f002f, 0x405f002c, 0x4057002e, 0x4057002c,
++	0x404f002e, 0x404f002c, 0x404f0029, 0x4047002d,
++	0x4047002a, 0x40470028, 0x403f002c, 0x403f0029,
++	0x4037002e, 0x4037002b, 0x40370029, 0x40370027,
++	0x402f002c, 0x402f0029, 0x402f0027, 0x402f0025,
++	0x4027002c, 0x4027002a, 0x40270028, 0x40270025,
++	0x40270024, 0x401f002d, 0x401f002b, 0x401f0028,
++	0x401f0026, 0x401f0024, 0x401f0022, 0x401f0020,
++	0x401f001e, 0x4017002c, 0x40170029, 0x40170027,
++	0x40170025, 0x40170023, 0x40170021, 0x4017001f,
++	0x4017001d, 0x4017001c, 0x4017001a, 0x40170019,
++	0x40170018, 0x40170016, 0x400f002c, 0x400f0029,
++	0x400f0027, 0x400f0024, 0x400f0023, 0x400f0021,
++	0x400f001f, 0x400f001d, 0x400f001c, 0x400f001a,
++	0x400f0018, 0x400f0017, 0x400f0016, 0x400f0015,
++	0x400f0115, 0x400f0215, 0x400f0315, 0x400f0415,
++	0x400f0515, 0x400f0615, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++	0x400f0715, 0x400f0715, 0x400f0715, 0x400f0715,
++};
+ 
++
+ /* Extracted from MMIO dump of 6.30.223.141 */
+ static const u32 b43_ntab_tx_gain_ipa_2057_rev9_2g[] = {
+ 	0x60ff0031, 0x60e7002c, 0x60cf002a, 0x60c70029,
+@@ -2938,6 +2974,14 @@
+ 	 -1,    0,
+ };
+ 
++/* radio 2057 rev 12, from the TD-W9970 v3 port */
++static const s16 b43_ntab_rf_pwr_offset_2057_rev12_2g[] = {
++	-136, -136, -111,  -96,  -85,  -77,  -70,  -64,
++	 -59,  -55,  -51,  -47,  -44,  -41,  -38,  -35,
++	 -30,  -28,  -25,  -23,  -21,  -18,  -16,  -14,
++	 -12,  -10,   -9,   -7,   -5,   -3,   -2,    0,
++};
++
+ /* Extracted from MMIO dump of 6.30.223.248
+  * Entries: 0, 26, 28, 29, 30, 31 were guessed
+  */
+@@ -3705,6 +3749,8 @@
+ 				return b43_ntab_tx_gain_ipa_2057_rev5_2g;
+ 			if (phy->radio_rev == 8)
+ 				return b43_ntab_tx_gain_ipa_2057_rev8_2g;
++			if (phy->radio_rev == 12)
++				return b43_ntab_tx_gain_ipa_2057_rev12_2g;
+ 			break;
+ 		case 6:
+ 			if (dev->dev->chip_id == BCMN_CHIP_ID_BCM47162)
+@@ -3800,6 +3846,8 @@
+ 		case 8:
+ 			if (phy->radio_rev == 8)
+ 				return b43_ntab_rf_pwr_offset_2057_rev8_2g;
++			if (phy->radio_rev == 12)
++				return b43_ntab_rf_pwr_offset_2057_rev12_2g;
+ 			break;
+ 		}
+ 
