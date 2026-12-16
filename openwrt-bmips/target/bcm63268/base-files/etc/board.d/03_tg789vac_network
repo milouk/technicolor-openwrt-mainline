@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# TG789vac v2 network defaults. Runs after the subtarget's 02_network,
+# which has no case for this board; without this file 99-default_network
+# puts only the DSA conduit eth0 in br-lan, the lan1-4 user ports stay down
+# and the RAM-booted image cannot be reached over Ethernet.
+#
+# Same layout as the Sagem F@ST 3864 OP clone base: lan1-4 on the external
+# BCM53125, "wan" = the internal switch's GPHY port (stock eth4, unused in
+# production). LAN stays at the default static 192.168.1.1/24, the fixed
+# bench/management address of the TG788 (openwrt-bmips-63381 02_network).
+# The production config (DSL VLANs, PPPoE relay, VoIP) is NOT set here: see
+# docs/README.md#drop-in-parity-and-pppoe-relay and docs/README.md#drop-in-parity-and-pppoe-relay.
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+technicolor,tg789vac-v2)
+	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+	;;
+esac
+
+board_config_flush
+
+exit 0

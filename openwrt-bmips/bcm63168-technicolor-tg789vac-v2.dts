@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Technicolor TG789vac v2 (board VANT-6, template VANT-F) — BCM63168.
+ *
+ * Every board-specific value below was read from the LIVE stock unit
+ * (, docs/README.md#achilles-bcm63168-hardware-map):
+ *  - boardparms walked from g_pCurrentBp with exact ids recovered from the
+ *    stock kernel's own BpGet*() getters (no enum guessing);
+ *  - LED/button tables decoded from stock technicolor_led.ko /
+ *    technicolor_button.ko (relocations resolved);
+ *  - GPIO direction/data and pin-mux registers read live.
+ * Flash partitions are ALL read-only on purpose: bring-up images must not be
+ * able to write NAND (recoverability). Remove read-only only for a real port.
+ */
+
+#include "bcm63268.dtsi"
+
+/ {
+	model = "Technicolor TG789vac v2 (VANT-6)";
+	compatible = "technicolor,tg789vac-v2", "brcm,bcm63168", "brcm,bcm63268";
+
+	aliases {
+		led-boot = &led_power_green;
+		led-failsafe = &led_power_red;
+		led-running = &led_power_green;
+		led-upgrade = &led_power_green;
+	};
+
+	/*
+	 * We ONLY boot this image via kexec from the stock kernel (bootloader is
+	 * secure-boot locked). kexec_tch (tools/kexec, tp1_release=1 park_phys=
+	 * 0x011e0000 dsl_hold=1) holds the live VDSL PHY, then parks TP1 in a
+	 * polling stub at brcm,tp1-park, inside the no-map dsl@1000000 page.
+	 * Patch 208 releases it ("GO!!") to the bootloader-style CPU1 entry, so
+	 * it waits in bmips_smp_movevec before the xDSL driver reuses the page.
+	 * This first Achilles image stays single-threaded ("nosmp", build gate
+	 * tools/kexec/image/check-nosmp.py); the TG788 runs both threads with the
+	 * same handshake. Unlike the TG788's patch 208, ours releases CPU1 with
+	 * "GO!!" even under nosmp, never "HALT": the park page is inside the DSL
+	 * PHY page that the xDSL driver zeroes and reloads, so CPU1 must have left
+	 * it. Last /chosen wins over the bmips dtsi default.
+	 *
+	 * Fire parameters, as proven on the TG788 (S99mainline) plus the 63x68
+	 * extras: shutdown_devices=1 (the only vendor-side setting that ever
+	 * shortened the TG788 stale-DMA crash window) tp1_release=1
+	 * park_phys=0x011e0000 dsl_hold=1; halt_iudma=7 (switch+SAR+PCM, built
+	 * for 63x68 but not yet exercised on any box) is worth adding because
+	 * stock VANT-6 runs voice and the FAP. Fire only after stock's voice init
+	 * has finished (TG788 lesson: kexec mid-EndpointInit failed 3 times).
+	 *
+	 * pd_ignore_unused clk_ignore_unused: the TG788 release cmdline carries
+	 * pd_ignore_unused so genpd does not power off the blocks stock left on
+	 * whose drivers bind late or never claim them. The 63168 also has a gate
+	 * clock controller (the 63381 tree has none), and nothing claims the
+	 * VDSL clocks/power: the xdsl node has no clocks/power-domains and its
+	 * module loads after late_initcall_sync. Without both flags genpd turns
+	 * off vdsl-phy/vdsl-mips/wlan-pads and clk_disable_unused gates vdsl,
+	 * vdsl_afe, vdsl_qproc and phymips before bcm63xx-xdsl can load, and its
+	 * first LMEM access then hits a dead block. Side effect: FAP clocks and
+	 * power stay as stock left them (README.md "Shared-fix parity": the FAP
+	 * is a 63168-only kexec risk with no TG788 precedent).
+	 */
+	chosen {
+		bootargs = "earlycon nosmp pd_ignore_unused clk_ignore_unused";
+		brcm,tp1-park = <0x011e0000>;
+	};
+
+	/*
+	 * The DSL PHY's 2 MB SDRAM page. MUST be 2 MB aligned: the PHY derives
+	 * its TLB window from xface->sdram_base & 0x1FE00000. Stock uses
+	 * exactly this page (live: image at 0x010CE000 = page + 0xCE000,
+	 * shared pool at the top, 0xdeadbeef marker at page_top - 8).
+	 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		dsl_rsvd: dsl@1000000 {
+			reg = <0x01000000 0x00200000>;
+			no-map;
+		};
+
+		/*
+		 * pstore/ramoops: the kmod-pstore + kmod-ramoops modules ship in the
+		 * rootfs (and autoload), so /sys/fs/pstore works as soon as a ramoops
+		 * region is declared. The region is NOT declared here on purpose: on
+		 * the 63381 the harness could carve ramoops out of a VERIFIED gap in
+		 * /proc/iomem (tools/kexec/image/debug/*ramoops*), but on VANT-6 the
+		 * whole dsl@1000000 window is live PHY DRAM (image at +0xCE000, shared
+		 * pool at the top) and the SoC /memory size is filled in by the
+		 * bootloader (bcm63268.dtsi memory@0 reg=<0 0>), so no fixed address can
+		 * be proven collision-free off-hardware. Add a
+		 *     ramoops@<addr> { compatible = "ramoops"; reg = <addr size>;
+		 *                      console-size/pmsg-size/record-size ...; };
+		 * node here once the 63268 kexec memory map / iomem gap is confirmed on
+		 * the bench (see docs/README.md#running-mainline-via-kexec). Until then ramoops.ko loads and
+		 * stays idle (no backend) — harmless.
+		 */
+	};
+
+	/* stock technicolor_button.ko, VANT-6 table: 4 keys, all active-low */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <20>;
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio 20 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-info {
+			label = "info";
+			gpios = <&gpio 18 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_INFO>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan_eco";
+			gpios = <&gpio 35 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RFKILL>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio 34 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * LEDs: two cascaded 74HC595 bit-banged by stock "shiftled":
+	 * rck(latch)=GPIO 9, clk=GPIO 0, data=GPIO 1, 16 bits, bit 0 shifted
+	 * first, LED lit when its bit is 0. gpio-74x164 shifts MSB-first with
+	 * CS as the latch, so stock bit b == sr0 pin (15 - b).
+	 * "orange" on stock is an aggregate of red+green (no own pin).
+	 */
+	spi-gpio {
+		compatible = "spi-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		sck-gpios = <&gpio 0 GPIO_ACTIVE_HIGH>;
+		mosi-gpios = <&gpio 1 GPIO_ACTIVE_HIGH>;
+		cs-gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
+		num-chipselects = <1>;
+
+		sr0: gpio@0 {
+			compatible = "fairchild,74hc595";
+			reg = <0>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			registers-number = <2>;
+			spi-max-frequency = <100000>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_power_green: led-power-green {
+			/* stock "power:green", 74HC595 bit 11 */
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 4 GPIO_ACTIVE_LOW>;
+		};
+
+		led_power_red: led-power-red {
+			/* stock "power:red", 74HC595 bit 8 */
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&sr0 7 GPIO_ACTIVE_LOW>;
+		};
+
+		led-power-blue {
+			/* stock "power:blue", 74HC595 bit 9 */
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&sr0 6 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wlan-green {
+			/* stock "wlan:green", 74HC595 bit 5 */
+			function = LED_FUNCTION_WLAN;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 10 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wlan-red {
+			/* stock "wlan:red", 74HC595 bit 4 */
+			function = LED_FUNCTION_WLAN;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&sr0 11 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wlan-5g-green {
+			/* stock "wlan_5g:green", 74HC595 bit 3 */
+			function = LED_FUNCTION_WLAN;
+			function-enumerator = <5>;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 12 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wlan-5g-red {
+			/* stock "wlan_5g:red", 74HC595 bit 2 */
+			function = LED_FUNCTION_WLAN;
+			function-enumerator = <5>;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&sr0 13 GPIO_ACTIVE_LOW>;
+		};
+
+		led_broadband_green: led-broadband-green {
+			/* stock "broadband:green", 74HC595 bit 10 */
+			function = "broadband";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 5 GPIO_ACTIVE_LOW>;
+		};
+
+		led-internet-red {
+			/* stock "internet:red", 74HC595 bit 14 */
+			function = LED_FUNCTION_WAN_ONLINE;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&sr0 1 GPIO_ACTIVE_LOW>;
+		};
+
+		led-internet-green {
+			/* stock "internet:green", 74HC595 bit 15 */
+			function = LED_FUNCTION_WAN_ONLINE;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 0 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wps-red {
+			/* stock "wps:red", 74HC595 bit 7 */
+			function = LED_FUNCTION_WPS;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&sr0 8 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wps-green {
+			/* stock "wps:green", 74HC595 bit 6 */
+			function = LED_FUNCTION_WPS;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 9 GPIO_ACTIVE_LOW>;
+		};
+
+		led-ethernet-green {
+			/* stock "ethernet:green", 74HC595 bit 12 */
+			function = LED_FUNCTION_LAN;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 3 GPIO_ACTIVE_LOW>;
+		};
+
+		led-iptv-green {
+			/* stock "iptv:green", 74HC595 bit 0 */
+			function = "iptv";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 15 GPIO_ACTIVE_LOW>;
+		};
+
+		led-voip-green {
+			/* stock "voip:green", 74HC595 bit 1 */
+			function = "voip";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&sr0 14 GPIO_ACTIVE_LOW>;
+		};
+
+		led-voip-red {
+			/* stock "voip:red", 74HC595 bit 13 */
+			function = "voip";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&sr0 2 GPIO_ACTIVE_LOW>;
+		};	};
+};
+
+/*
+ * GPIO state the stock firmware leaves set (live dir/data regs):
+ *  39 = bp WirelessPowerDownGpio (active-low) -> output HIGH (radio powered).
+ *  19 = stock output HIGH; owner not yet identified (pinmux alt = adsl_spi_mosi,
+ *       see voip-slic-config.md §5). Hogged to the exact stock state until identified.
+ *  15 = SLIC /RESET (stock voice element 0x0bf = 0x800f, active-low). No longer
+ *       hogged here: the si3226x node below requests it as reset-gpios (asserted),
+ *       so the SLIC is held in reset from the moment that driver binds. Until the
+ *       voice modules are loaded (none autoload) GPIO 15 is left un-driven, which
+ *       is the same state the SLIC sees at power-on reset (voip-driver.md §7.1).
+ */
+&gpio {
+	wlan-power-hog {
+		gpio-hog;
+		gpios = <39 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "wlan-power-down-n";
+	};
+
+	stock-out19-hog {
+		gpio-hog;
+		gpios = <19 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "stock-gpio19";
+	};
+};
+
+/*
+ * The DSL core (DHIF mailbox block). Host-side MMIO base phys 0x10756000
+ * (KSEG1 0xB0756000 in the stock driver); doorbell at +0x38. Bound to the
+ * open driver bcm63xx-xdsl. IRQ: mainline already defines
+ * BCM63268_IRQ_XDSL (23) on periph_intc.
+ * Pins: stock leaves GPIO 10/11 muxed to the VDSL PHY (live BASEMODE=0x40,
+ * bit 6) — the PHY drives the 6303 line driver itself. Stock does NOT use the
+ * adsl_spi function (live MODE reg = 0; GPIO 18 is the info button), so we
+ * request only vdsl_phy_override_0 (needs our pinctrl group-name fix patch).
+ */
+/*
+ * 2.4 GHz: the SoC-integrated WLAN core (chipnum 0x6362, PCI id 14e4:435f,
+ * corerev 22, N-PHY rev 8, radio 2057 rev 12 — fingerprinted live). Driven by
+ * b43-next's host_soc_bcm6362 (reg names per b43-next; node layout from the
+ * TD-W9970 v3 port, same BCM63168). Board data: no SROM on the chip ->
+ * /lib/firmware/b43-next/sprom-6362.bin (our own dump, b43-next patch 900).
+ * 5 GHz: BCM4360 rev 3 on &pcie -> b43-next AC-PHY (sprom-4360.bin override).
+ */
+&{/ubus} {
+	wlan: bus@10004000 {
+		compatible = "brcm,bcm6362-wlan-bus-axi";
+		reg = <0x10004000 0x1000>,
+		      <0x10007000 0x100>;
+		reg-names = "chipcommon", "wlan-ctrl";
+		clocks = <&periph_clk BCM63268_CLK_WLAN_OCP>;
+		resets = <&periph_rst BCM63268_RST_WLAN_SHIM>,
+			 <&periph_rst BCM63268_RST_WLAN_UBUS>;
+		reset-names = "wlan", "wlan-ubus";
+		ranges = <0x00000000 0x10004000 0x00002000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0x000fffff 0xffff>;
+		interrupt-map = <0x00005000 0 &periph_intc 0 BCM63268_IRQ_WLAN>;
+	};
+};
+
+/*
+ * PTM data path (ptm0): SAR/XTM processor + its iuDMA (same engine as
+ * enetsw). Driver bcm63xx-xtm; RX iuDMA ch 0 (IRQ ATM_DMA0), TX ch 4 polled.
+ */
+&{/ubus} {
+	ptm: xtm@10007800 {
+		compatible = "brcm,bcm63268-xtm";
+		reg = <0x10007800 0x1600>,	/* SAR/XTM processor */
+		      <0x1000c000 0x80>,	/* SAR iuDMA controller */
+		      <0x1000c200 0x200>,	/* SAR iuDMA channels */
+		      <0x1000c400 0x200>;	/* SAR iuDMA state RAM */
+		reg-names = "sar", "dma", "dma-channels", "dma-sram";
+		interrupt-parent = <&periph_intc>;
+		interrupts = <BCM63268_IRQ_ATM_DMA0>;
+		clocks = <&periph_clk BCM63268_CLK_SAR>;
+		resets = <&periph_rst BCM63268_RST_SAR>;
+		power-domains = <&periph_pwr BCM63268_POWER_DOMAIN_SAR>;
+		status = "okay";
+	};
+};
+
+&{/ubus} {	/* the ubus node has no label in bcm63268.dtsi */
+	xdsl: dsl@10756000 {
+		compatible = "brcm,bcm63168-xdsl", "brcm,bcm63268-xdsl";
+		reg = <0x10756000 0x1000>,	/* DHIF mailbox */
+		      <0x10780000 0x60000>,	/* host LMEM: PHY LMEM seg, rings,
+						 * xface @+0x5FF90 (live) => >=384K */
+		      <0x10001800 0x4>;		/* PHY run/reset ctrl (live) */
+		reg-names = "dhif", "lmem", "ctrl";
+		interrupt-parent = <&periph_intc>;
+		interrupts = <BCM63268_IRQ_XDSL>;
+		memory-region = <&dsl_rsvd>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_vdsl_phy_override_0>;
+		/* Live VANT-6 boardparms: AfeId0 = 0x10808900 (INT AFE | LD 6303 |
+		 * Annex A | combo | 6303 rev 12.3.30); IntAFELDPwr = GPIO 10, which
+		 * stock leaves in PHY mux mode (not a host GPIO) -> no afe-power-gpios. */
+		brcm,afe-id = <0x10808900>;
+		status = "okay";
+	};
+};
+
+/*
+ * FXS voice (2 lines): Si32261 (Si3226x) SLIC on native HSSPI CS1 + the BCM63268
+ * PCM block/IUDMA. Drivers: bcm63268-pcm, si3226x, bcm63xx-voice-dahdi (DAHDI
+ * span). Since the TG788 voice work all three AUTOLOAD (shared bcm63xx-voice
+ * package): the SLIC is reset, patched and calibrated at every boot, but the
+ * si3226x DC-DC converter (VBAT) stays OFF unless the module is loaded with
+ * enable_dcdc=1, and without VBAT the DAHDI span refuses to register. On this
+ * board enable_dcdc=1 only comes from uci voip.main.enable_dcdc (package
+ * voip-userspace, default 0), never from /etc/modules.conf as on the TG788:
+ * keep it 0 until the first-power-up checklist in docs/README.md#voice-slic-pcm-dahdi §7.
+ * Every value was recovered read-only from the stock endpointdd.ko;
+ * provenance in voip-driver.md.
+ *
+ * PCM block + its IUDMA. #clock-cells = <0>: the block also provides the PCLK
+ * the SLIC runs on (stock brings PCM up before the SLIC). No pinmux: the PCM
+ * pins have no mux entry in pinctrl-bcm63268.
+ */
+&{/ubus} {
+	pcm: pcm@1000b000 {
+		compatible = "brcm,bcm63268-pcm";
+		reg = <0x1000b000 0x8c>,		/* PCM control + PLL + slot table */
+		      <0x1000b800 0x420>;	/* PCM IUDMA: ctrl, chan, state RAM */
+		reg-names = "pcm", "dma";
+		interrupt-parent = <&periph_intc>;
+		interrupts = <BCM63268_IRQ_PCM_DMA0>, <BCM63268_IRQ_PCM_DMA1>;
+		interrupt-names = "rx", "tx";
+		clocks = <&periph_clk BCM63268_CLK_PCM>;
+		resets = <&periph_rst BCM63268_RST_PCM>;
+		power-domains = <&periph_pwr BCM63268_POWER_DOMAIN_PCM>;
+		#clock-cells = <0>;		/* provides PCLK to the SLIC */
+		brcm,timeslots = <0 1>;		/* FXS1 TS0, FXS2 TS1 (16-bit) */
+		status = "okay";
+	};
+};
+
+/*
+ * The SLIC sits on native HSSPI chip-select 1 (SPI mode 3). No GPIO CS and no
+ * pinmux (only CS4..7 have a mux). reset-gpios is GPIO 15 (SLIC /RESET, the hog
+ * removed above); the si3226x driver requests it asserted so the chip is held
+ * in reset until bring-up completes. debugfs appears under /sys/kernel/debug/
+ * spi1.1 (spi1 = hsspi alias, dev 1 = this node).
+ */
+&hsspi {
+	status = "okay";
+
+	slic: slic@1 {
+		compatible = "silabs,si32261";
+		reg = <1>;			/* native HSSPI SS1, no GPIO CS */
+		spi-max-frequency = <6250000>;
+		spi-cpol;
+		spi-cpha;			/* SPI mode 3 */
+		reset-gpios = <&gpio 15 GPIO_ACTIVE_LOW>;
+		clocks = <&pcm>;
+		clock-names = "pclk";
+		silabs,pcm-timeslots = <0 1>;
+		/* VANT-6 deviceProfile 13 -> MultiBOM[9] (the driver default; the
+		 * TG788 sets <4>). Explicit so both boards state their BOM. */
+		silabs,general-config = <9>;
+	};
+};
+
+/* DAHDI span tying the two FXS lines (SLIC + PCM) into one analog span. */
+/ {
+	fxs {
+		compatible = "brcm,bcm63xx-fxs-dahdi";
+		brcm,slic = <&slic>;
+		brcm,pcm = <&pcm>;
+	};
+};
+
+&ehci {
+	status = "okay";
+};
+
+&ohci {
+	status = "okay";
+};
+
+&usbh {
+	status = "okay";
+};
+
+&ethernet {
+	status = "okay";
+	/* base MAC (stock eth = a4:91:b1:XX:XX:XX) from the RIP, see &nflash */
+	nvmem-cells = <&macaddr_rip_3ffe>;
+	nvmem-cell-names = "mac-address";
+};
+
+/*
+ * Ethernet (live boardparms + stock ethswctl, read-only):
+ *  internal switch: port 3 = GPHY (stock eth4, WAN), port 4 = RGMII to ext sw.
+ *  external switch: BCM53125 (page 2 reg 0x30 = 0x53125) on MDIO, ports 1-4
+ *  = stock eth0..eth3 (LAN). RGMII: internal port-4 ctrl = 0xc1 and ext IMP
+ *  ctrl = 0x01 -> each side adds TX delay only => "rgmii-txid" on both ends.
+ *  GPHY address: live RoboswGphyCtrl (gpio_cntl+0x54) = 0x40033600 ->
+ *  PHYAD_BASE (bits 31:30) = 1 -> base 8 -> GPHY answers at MDIO 12 (bp
+ *  GphyBaseAddress = 8). Mainline only touches the power bits of that
+ *  register, and we boot by kexec from stock, so it stays at 12: describe it
+ *  there and leave the dtsi's phy4@4 unused.
+ */
+&mdio_int {
+	phy12: ethernet-phy@c {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <12>;
+
+		resets = <&periph_rst BCM63268_RST_GPHY>;
+		reset-names = "phy";
+		reset-assert-us = <2000>;
+		reset-deassert-us = <2000>;
+	};
+};
+
+&phy4 {
+	status = "disabled";
+};
+
+&mdio_ext {
+	switch@1e {
+		compatible = "brcm,bcm53125";
+		reg = <0x1e>;
+
+		dsa,member = <1 0>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+				label = "lan1";
+			};
+
+			port@2 {
+				reg = <2>;
+				label = "lan2";
+			};
+
+			port@3 {
+				reg = <3>;
+				label = "lan3";
+			};
+
+			port@4 {
+				reg = <4>;
+				label = "lan4";
+			};
+
+			port@8 {
+				reg = <8>;
+				phy-mode = "rgmii-txid";
+				ethernet = <&switch0port4>;
+
+				fixed-link {
+					speed = <1000>;
+					full-duplex;
+				};
+			};
+		};
+	};
+};
+
+&switch0 {
+	dsa,member = <0 0>;
+
+	ports {
+		port@3 {
+			reg = <3>;
+			label = "wan";
+			phy-handle = <&phy12>;
+			phy-mode = "gmii";
+		};
+
+		switch0port4: port@4 {
+			reg = <4>;
+			label = "extsw";
+			phy-mode = "rgmii-txid";
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+	};
+};
+
+&nflash {
+	status = "okay";
+
+	nandcs@0 {
+		compatible = "brcm,nandcs";
+		reg = <0>;
+		/*
+		 * Live brcmnand v4.0 CS0 ACC_CONTROL = 0xf7881010: RD/WR ECC on,
+		 * ECC level 8 (BCH-8 per 512 B), spare 16 B per 512 B sector
+		 * (= 64 B OOB per 2 KiB page). Must match stock exactly or every read
+		 * fails ECC. NO nand-on-flash-bbt: stock keeps a Technicolor BBT at
+		 * 0x7d20000 (cmdline tbbt_addr) that Linux would not recognise, and it
+		 * would then WRITE its own table. Without it, bad blocks are scanned
+		 * from OOB markers in RAM only.
+		 */
+		nand-ecc-step-size = <512>;
+		nand-ecc-strength = <8>;
+		brcm,nand-oob-sector-size = <16>;
+
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * Stock Technicolor layout, offsets located on the live unit by hashing
+		 * every erase block of mtd0 against the per-partition backups.
+		 * ALL read-only: bring-up images must never write NAND.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "bootloader";
+				reg = <0x0000000 0x0020000>;
+				read-only;
+			};
+
+			partition@20000 {
+				label = "eripv2";
+				reg = <0x0020000 0x0020000>;
+				read-only;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					/* RIP v1 fixed field: base MAC + 2 B checksum */
+					macaddr_rip_3ffe: macaddr@3ffe {
+						reg = <0x3ffe 0x6>;
+					};
+				};
+			};
+
+			partition@40000 {
+				label = "rawstorage";
+				reg = <0x0040000 0x0040000>;
+				read-only;
+			};
+
+			partition@80000 {
+				label = "rootfs_data";
+				reg = <0x0080000 0x1f80000>;
+				read-only;
+			};
+
+			partition@2000000 {
+				label = "bank_1";
+				reg = <0x2000000 0x2e60000>;
+				read-only;
+			};
+
+			partition@4e60000 {
+				label = "bank_2";
+				reg = <0x4e60000 0x2e60000>;
+				read-only;
+			};
+
+			/* 0x7cc0000..: Technicolor BBT (0x7d20000) + eripv2 mirror
+			 * (0x7e60000, identical to partition@20000) */
+			partition@7cc0000 {
+				label = "reserved";
+				reg = <0x7cc0000 0x0340000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/* 5 GHz BCM4360 rev 3 (14e4:43a2) at 02:00.0 -> b43-next AC-PHY */
+&pcie {
+	status = "okay";
+};
