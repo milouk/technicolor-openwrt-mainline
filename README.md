@@ -7,9 +7,9 @@ images, and the box falls back to stock if a boot fails.
 
 - **TG788vac v3** (BCM63381, board "VANT-Z") — the test unit. Almost all of its
   hardware already runs on mainline, auto-started at power-on.
-- **TG789vac v2 "Achilles"** (BCM63168, board "VANT-6") — originally a WIND (Greece) gateway, now run on an OTE/Otenet line; the
-  production box. It gets every shared fix and is only tested once
-  the TG788 can stand in for it.
+- **TG789vac v2 "Achilles"** (BCM63168, board "VANT-6") — originally a WIND
+  (Greece) gateway, now run on an OTE/Otenet line. The production box: it gets
+  every shared fix and is only tested once the TG788 can stand in for it.
 
 These are the gateways European ISPs hand out with a DSL line. When the ISP
 stops updating them they become locked boxes running a 2.6/3.x vendor kernel on
