@@ -1,0 +1,123 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] mtd: rawnand: brcmnand: Add vendor-compatible spare programming
+
+The BCH code of these controllers also covers the spare area's free
+bytes. Broadcom vendor kernels keep jffs2 cleanmarkers there: an erased
+block has the cleanmarker in spare bytes 1-8 with the ECC bytes still
+0xff (it reads as erased), and the first data written to that page is
+programmed together with the cleanmarker, so its ECC covers it.
+
+brcmnand programs a data page with a 0xff spare. On a clean-marked page
+the stored ECC then no longer matches the cells and the sector reads back
+uncorrectable: on the TG788vac v3 (BCM63381, v7.0) a jffs2 write into the
+stock firmware's overlay left page 0 of every fresh block unreadable, and
+6.18 refused to mount the filesystem afterwards.
+
+Add "brcm,nand-preserve-spare" for a NAND chip shared with vendor
+firmware: before a data page is programmed its spare is read raw and
+handed to the normal program path, so the data goes out together with
+the spare already on flash; a spare-only write is programmed with ECC
+disabled. Both reproduce the vendor layout byte for byte (checked on a
+TG788vac v3 with raw and ECC read-back: data written after a cleanmarker
+reads back clean with ECC, and a cleanmarker-only page equals the vendor
+firmware's free blocks).
+---
+--- a/Documentation/devicetree/bindings/mtd/brcm,brcmnand.yaml
++++ b/Documentation/devicetree/bindings/mtd/brcm,brcmnand.yaml
+@@ -155,6 +155,15 @@ patternProperties:
+           ECC option can not be specified at the same time.
+         $ref: /schemas/types.yaml#/definitions/flag
+ 
++      brcm,nand-preserve-spare:
++        description:
++          Program pages the way Broadcom vendor kernels do, for flash shared
++          with vendor firmware that keeps jffs2 cleanmarkers in the spare
++          area. The BCH code also covers the spare's free bytes, so a data
++          page is programmed together with the spare already on flash, and
++          a spare-only write is programmed without ECC.
++        $ref: /schemas/types.yaml#/definitions/flag
++
+     unevaluatedProperties: false
+ 
+ allOf:
+--- a/drivers/mtd/nand/raw/brcmnand/brcmnand.c
++++ b/drivers/mtd/nand/raw/brcmnand/brcmnand.c
+@@ -344,6 +344,8 @@ struct brcmnand_host {
+ 
+ 	struct brcmnand_cfg	hwcfg;
+ 	struct brcmnand_controller *ctrl;
++	/* brcm,nand-preserve-spare: vendor-compatible spare programming */
++	bool			preserve_spare;
+ };
+ 
+ enum brcmnand_reg {
+@@ -2336,6 +2338,9 @@ static int brcmnand_write(struct mtd_inf
+ 	struct brcmnand_host *host = nand_get_controller_data(chip);
+ 	struct brcmnand_controller *ctrl = host->ctrl;
+ 	unsigned int i, j, trans = mtd->writesize >> FC_SHIFT;
++	u16 acc_offs = brcmnand_cs_offset(ctrl, host->cs, BRCMNAND_CS_ACC_CONTROL);
++	bool raw_spare = host->preserve_spare && !buf;
++	u32 acc = 0;
+ 	int status, ret = 0;
+ 
+ 	dev_dbg(ctrl->dev, "write %llx <- %p\n", (unsigned long long)addr, buf);
+@@ -2361,6 +2366,16 @@ static int brcmnand_write(struct mtd_inf
+ 		goto out;
+ 	}
+ 
++	/*
++	 * brcm,nand-preserve-spare: a spare-only write (a jffs2 cleanmarker)
++	 * is programmed without ECC, so the page keeps 0xff ECC bytes and
++	 * still reads as erased, like the vendor firmware's free blocks.
++	 */
++	if (raw_spare) {
++		acc = nand_readreg(ctrl, acc_offs);
++		brcmnand_set_ecc_enabled(host, 0);
++	}
++
+ 	for (i = 0; i < trans; i++, addr += FC_BYTES) {
+ 		/* full address MUST be set before populating FC */
+ 		brcmnand_set_cmd_addr(mtd, addr);
+@@ -2400,6 +2415,8 @@ static int brcmnand_write(struct mtd_inf
+ 		}
+ 	}
+ out:
++	if (raw_spare)
++		nand_writereg(ctrl, acc_offs, acc);
+ 	brcmnand_wp(mtd, 1);
+ 	return ret;
+ }
+@@ -2408,9 +2425,25 @@ static int brcmnand_write_page(struct na
+ 			       int oob_required, int page)
+ {
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
++	struct brcmnand_host *host = nand_get_controller_data(chip);
+ 	void *oob = oob_required ? chip->oob_poi : NULL;
+ 	u64 addr = (u64)page << chip->page_shift;
+ 
++	/*
++	 * brcm,nand-preserve-spare: the BCH code also covers the spare's free
++	 * bytes, where vendor firmware keeps jffs2 cleanmarkers. Program the
++	 * data together with the spare already on flash (read raw first), so
++	 * the ECC covers what the cells will hold. Programming such a page
++	 * with a 0xff spare leaves an uncorrectable sector.
++	 */
++	if (host->preserve_spare && !oob) {
++		int ret = brcmnand_read_oob_raw(chip, page);
++
++		if (ret)
++			return ret;
++		oob = chip->oob_poi;
++	}
++
+ 	return brcmnand_write(mtd, chip, addr, (const u32 *)buf, oob);
+ }
+ 
+@@ -2900,6 +2933,7 @@ static int brcmnand_setup_dev(struct brc
+ 
+ 	memset(cfg, 0, sizeof(*cfg));
+ 	use_strap = of_property_read_bool(np, "brcm,nand-ecc-use-strap");
++	host->preserve_spare = of_property_read_bool(np, "brcm,nand-preserve-spare");
+ 
+ 	/*
+ 	 * Either nand-ecc-xxx or brcm,nand-ecc-use-strap can be set. Error out

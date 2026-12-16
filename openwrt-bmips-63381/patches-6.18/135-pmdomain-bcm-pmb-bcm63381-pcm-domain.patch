@@ -1,0 +1,49 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] pmdomain: bcm: bcm-pmb: Add the BCM63381 PCM domain
+
+The BCM63381 PCM (voice) block sits on PMB bus 1, device 10, with two
+zones (Broadcom pmc_drv.h, PMB_ADDR_PCM / PMB_ZONES_PCM); the Broadcom
+voice driver powers it up with pmc_pcm_power_up() before it touches the
+PCM registers.
+
+Add it as BCM_PMB_PCM, handled like the other whole-device domains (USB,
+SAR, switch): every zone of the device is powered up.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0) with its PCM/SLIC voice
+path.
+---
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -252,6 +252,7 @@ static int bcm_pmb_power_on(struct gener
+ 	case BCM_PMB_HOST_USB:
+ 	case BCM_PMB_SAR:
+ 	case BCM_PMB_SWITCH:
++	case BCM_PMB_PCM:
+ 		return bcm_pmb_power_on_device(pmb, data->bus, data->device);
+ 	case BCM_PMB_SATA:
+ 		return bcm_pmb_power_on_sata(pmb, data->bus, data->device);
+@@ -275,6 +276,7 @@ static int bcm_pmb_power_off(struct gene
+ 	case BCM_PMB_HOST_USB:
+ 	case BCM_PMB_SAR:
+ 	case BCM_PMB_SWITCH:
++	case BCM_PMB_PCM:
+ 		return bcm_pmb_power_off_device(pmb, data->bus, data->device);
+ 	default:
+ 		dev_err(pmb->dev, "unsupported device id: %d\n", data->id);
+@@ -388,6 +390,7 @@ static const struct bcm_pmb_pd_data bcm_
+ 	{ .name = "pcie0",  .id = BCM_PMB_PCIE0,    .bus = 0, .device = 2, },
+ 	{ .name = "sar",    .id = BCM_PMB_SAR,      .bus = 1, .device = 8, },
+ 	{ .name = "switch", .id = BCM_PMB_SWITCH,   .bus = 1, .device = 9, },
++	{ .name = "pcm",    .id = BCM_PMB_PCM,      .bus = 1, .device = 10, },
+ 	{ },
+ };
+ 
+--- a/include/dt-bindings/soc/bcm-pmb.h
++++ b/include/dt-bindings/soc/bcm-pmb.h
+@@ -10,5 +10,6 @@
+ #define BCM_PMB_SATA				0x05
+ #define BCM_PMB_SAR				0x06
+ #define BCM_PMB_SWITCH				0x07
++#define BCM_PMB_PCM				0x08
+ 
+ #endif

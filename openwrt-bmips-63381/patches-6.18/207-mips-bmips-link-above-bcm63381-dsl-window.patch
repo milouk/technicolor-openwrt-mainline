@@ -1,0 +1,20 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: bmips: link the kernel above the BCM63381 DSL PHY window
+
+Local, RAM-boot only, never upstream: only needed while the kernel is
+started by kexec from the vendor firmware.
+
+The TG788 is started by kexec from the vendor kernel, whose VDSL PHY may
+still be running and writing to its SDRAM window at 0x010ce000-0x011fffff.
+Linked at 0x80010000, the kernel (with its initramfs) has to end below that
+window, which a full OpenWrt image no longer does. Link it right above the
+window instead; the memory below stays usable (minus the reserved ranges).
+---
+--- a/arch/mips/bmips/Platform
++++ b/arch/mips/bmips/Platform
+@@ -3,4 +3,4 @@
+ #
+ cflags-$(CONFIG_BMIPS_GENERIC)		+=				\
+ 		-I$(srctree)/arch/mips/include/asm/mach-bmips/
+-load-$(CONFIG_BMIPS_GENERIC)		:= 0xffffffff80010000
++load-$(CONFIG_BMIPS_GENERIC)		:= 0xffffffff81200000

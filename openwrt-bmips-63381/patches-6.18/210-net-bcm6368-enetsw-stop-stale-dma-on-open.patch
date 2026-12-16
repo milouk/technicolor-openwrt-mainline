@@ -1,0 +1,32 @@
+From: OpenWrt TG788vac v3 bring-up
+Subject: [PATCH] net: bcm6368-enetsw: stop stale DMA before (re)open on kexec
+
+On the BCM63381 the enetsw has no DT reset line and mainline is reached by
+kexec from the vendor kernel, which leaves the RX/TX DMA channels running.
+bcm6368_enetsw_open() reprograms the rings on top of the live engine, so under
+packet load the RX DMA writes into stale addresses and corrupts kernel memory
+(flood ~1s, light traffic ~10-15s). Stop both channels + the global DMA engine
+at the top of open(); harmless no-op on a cold boot where the block was reset.
+
+--- a/drivers/net/ethernet/broadcom/bcm6368-enetsw.c	2026-11-15 22:09:42.878510200 +0000
++++ b/drivers/net/ethernet/broadcom/bcm6368-enetsw.c	2026-11-15 22:09:42.878923867 +0000
+@@ -694,6 +694,19 @@
+ 	dmac_writel(priv, 0, DMAC_IRMASK_REG, priv->rx_chan);
+ 	dmac_writel(priv, 0, DMAC_IRMASK_REG, priv->tx_chan);
+ 
++	/*
++	 * kexec-from-stock robustness: the vendor kernel we kexec from leaves
++	 * the enetsw RX/TX DMA channels enabled against its own descriptor
++	 * rings, and this SoC has no DT reset line to have cleared them in
++	 * probe(). Stop both channels and the global DMA engine cleanly before
++	 * we reprogram the rings, otherwise the half-reconfigured channel keeps
++	 * mastering the bus into stale physical addresses and corrupts kernel
++	 * memory under packet load (near-instant under flood, ~10s light).
++	 */
++	bcm6368_enetsw_disable_dma(priv, priv->tx_chan);
++	bcm6368_enetsw_disable_dma(priv, priv->rx_chan);
++	dma_writel(priv, 0, DMA_CFG_REG);
++
+ 	ret = request_irq(priv->irq_rx, bcm6368_enetsw_isr_dma,
+ 			  0, ndev->name, ndev);
+ 	if (ret)

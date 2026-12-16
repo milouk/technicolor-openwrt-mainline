@@ -1,0 +1,160 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: bmips: BCM63381 optional CPU clock request (overclock)
+
+Local, not for upstream. If /cpus has "brcm,cpu-frequency" (Hz), reprogram
+SYSPLL channel 0's divider before the frequency is read back, using
+Broadcom's 6838 sequence (clear load_en, set mdiv + override, set
+load_en). The TG788vac v3 DTS requests 800 MHz (divider 3): 90-minute
+soak with both threads under checksum load clean, ~27 % more CPU
+throughput.
+
+The divider survives a warm reset, and the vendor firmware boots next
+(it kexecs this kernel), so a reboot notifier puts the strapped divider
+(MISC strap MIPS_PLL_FVCO) back on the way down. The mailbox helper
+loses __init for that.
+---
+--- a/arch/mips/bmips/setup.c
++++ b/arch/mips/bmips/setup.c
+@@ -10,6 +10,7 @@
+ #include <linux/init.h>
+ #include <linux/bitops.h>
+ #include <linux/memblock.h>
++#include <linux/notifier.h>
+ #include <linux/ioport.h>
+ #include <linux/kernel.h>
+ #include <linux/io.h>
+@@ -17,6 +18,7 @@
+ #include <linux/of_clk.h>
+ #include <linux/of_fdt.h>
+ #include <linux/libfdt.h>
++#include <linux/reboot.h>
+ #include <linux/smp.h>
+ #include <linux/types.h>
+ #include <asm/addrspace.h>
+@@ -425,25 +427,31 @@ static u32 bcm63268_cpufreq(void)
+  * BCM63381: the CPU clock is SYSPLL (PMB bus 0, device 6) channel 0 =
+  * VCO / mdiv. The VCO runs at 2400 MHz (50 MHz * 96 / 2); the CPU strap
+  * table {300, 800, 480, 600} MHz is mdiv {8, 3, 5, 4}. The PLL sits behind
+- * the PMC, whose boot ROM answers BPCM read commands on its DQM mailbox
+- * (request queue 0, reply queue 1); the frequency is read from the PLL so
+- * the CP0 timer matches the real clock. Any mailbox failure returns 0 and
+- * the DT mips-hpt-frequency is used instead.
++ * the PMC, whose boot ROM answers BPCM read/write commands on its DQM
++ * mailbox (request queue 0, reply queue 1). An optional "brcm,cpu-frequency"
++ * (Hz) in /cpus reprograms the channel-0 divider with Broadcom's 6838
++ * sequence; the frequency is always read back from the PLL, so the CP0
++ * timer matches the real clock. Any mailbox failure returns 0 and the DT
++ * mips-hpt-frequency is used instead.
+  */
+ #define BCM63381_PMC_DQM_STS	((void __iomem *)CKSEG1ADDR(0x10201820))
+ #define BCM63381_PMC_REQ(w)	((void __iomem *)CKSEG1ADDR(0x10201c00 + 4 * (w)))
+ #define BCM63381_PMC_RPL(w)	((void __iomem *)CKSEG1ADDR(0x10201c10 + 4 * (w)))
+ #define BCM63381_PMC_RPL_STS	BIT(1)
+ #define BCM63381_PMC_RD_BPCM	11
++#define BCM63381_PMC_WR_BPCM	13
+ #define BCM63381_SYSPLL		6
+ #define BCM63381_PLL_NDIV	7
+ #define BCM63381_PLL_PDIV	8
+ #define BCM63381_PLL_CH01	11
+ #define BCM63381_CH0_MDIV	0xff
++#define BCM63381_CH0_LOAD_EN	BIT(10)
++#define BCM63381_CH0_OVERRIDE	BIT(15)
+ 
+-static int __init bcm63381_pmc_bpcm(u8 cmd, u32 word, u32 val, u32 *out)
++/* not __init: the reboot notifier below uses it too */
++static int bcm63381_pmc_bpcm(u8 cmd, u32 word, u32 val, u32 *out)
+ {
+-	static u8 msgid __initdata;
++	static u8 msgid;
+ 	u32 r0, r2;
+ 	int i, w;
+ 
+@@ -476,7 +484,8 @@ static int __init bcm63381_pmc_bpcm(u8 c
+ 
+ static u32 bcm63381_cpufreq(void)
+ {
+-	u32 ndiv, pdiv, ch01, vco;
++	struct device_node *np;
++	u32 ndiv, pdiv, ch01, vco, want = 0;
+ 
+ 	if (bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_NDIV, 0, &ndiv) ||
+ 	    bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_PDIV, 0, &pdiv) ||
+@@ -484,12 +493,77 @@ static u32 bcm63381_cpufreq(void)
+ 		return 0;
+ 	ndiv &= 0x3ff;
+ 	pdiv &= 0x7;
+-	if (!ndiv || !pdiv || !(ch01 & BCM63381_CH0_MDIV))
++	if (!ndiv || !pdiv)
+ 		return 0;
+ 	vco = 50 * ndiv / pdiv;			/* MHz */
++
++	np = of_find_node_by_name(NULL, "cpus");
++	if (np) {
++		of_property_read_u32(np, "brcm,cpu-frequency", &want);
++		of_node_put(np);
++	}
++	want /= 1000000;			/* MHz */
++	if (want && !(vco % want) && vco / want >= 2 && vco / want <= 255 &&
++	    vco / want != (ch01 & BCM63381_CH0_MDIV)) {
++		u32 old = vco / (ch01 & BCM63381_CH0_MDIV ?: 1);
++		u32 v = ch01 & ~BCM63381_CH0_LOAD_EN;
++
++		bcm63381_pmc_bpcm(BCM63381_PMC_WR_BPCM, BCM63381_PLL_CH01, v, NULL);
++		v = (v & ~BCM63381_CH0_MDIV) | (vco / want) | BCM63381_CH0_OVERRIDE;
++		bcm63381_pmc_bpcm(BCM63381_PMC_WR_BPCM, BCM63381_PLL_CH01, v, NULL);
++		bcm63381_pmc_bpcm(BCM63381_PMC_WR_BPCM, BCM63381_PLL_CH01,
++				  v | BCM63381_CH0_LOAD_EN, NULL);
++		if (bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_CH01, 0, &ch01))
++			return 0;
++		pr_info("bcm63381: CPU clock %u -> %u MHz (SYSPLL ch0 /%u)\n",
++			old, vco / (ch01 & BCM63381_CH0_MDIV ?: 1),
++			ch01 & BCM63381_CH0_MDIV);
++	}
++	if (!(ch01 & BCM63381_CH0_MDIV))
++		return 0;
+ 	return vco / (ch01 & BCM63381_CH0_MDIV) * 1000000;
+ }
+ 
++/*
++ * The SYSPLL keeps its channel-0 divider across a warm reset, and the
++ * vendor firmware boots next (it is what kexecs this kernel), so a reboot
++ * would leave it running at our clock. Put the strapped divider back on
++ * the way down. Strap MIPS_PLL_FVCO (MISC 0x204 bits 1:0) selects
++ * 300/800/480/600 MHz = VCO 2400 / 8, 3, 5, 4.
++ */
++#define BCM63381_MISC_STRAP	((void __iomem *)CKSEG1ADDR(0x10000204))
++
++static int bcm63381_clk_reboot(struct notifier_block *nb, unsigned long action,
++			       void *data)
++{
++	static const u8 strap_mdiv[4] = { 8, 3, 5, 4 };
++	u32 mdiv = strap_mdiv[__raw_readl(BCM63381_MISC_STRAP) & 3];
++	u32 ch01;
++
++	if (bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_CH01, 0, &ch01) ||
++	    (ch01 & BCM63381_CH0_MDIV) == mdiv)
++		return NOTIFY_DONE;
++	ch01 &= ~BCM63381_CH0_LOAD_EN;
++	bcm63381_pmc_bpcm(BCM63381_PMC_WR_BPCM, BCM63381_PLL_CH01, ch01, NULL);
++	ch01 = (ch01 & ~BCM63381_CH0_MDIV) | mdiv | BCM63381_CH0_OVERRIDE;
++	bcm63381_pmc_bpcm(BCM63381_PMC_WR_BPCM, BCM63381_PLL_CH01, ch01, NULL);
++	bcm63381_pmc_bpcm(BCM63381_PMC_WR_BPCM, BCM63381_PLL_CH01,
++			  ch01 | BCM63381_CH0_LOAD_EN, NULL);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block bcm63381_clk_reboot_nb = {
++	.notifier_call = bcm63381_clk_reboot,
++};
++
++static int __init bcm63381_clk_reboot_init(void)
++{
++	if (of_machine_is_compatible("brcm,bcm63381"))
++		register_reboot_notifier(&bcm63381_clk_reboot_nb);
++	return 0;
++}
++late_initcall(bcm63381_clk_reboot_init);
++
+ static const struct bmips_cpufreq bmips_cpufreq_list[] = {
+ 	{ "brcm,bcm6318", &bcm6318_cpufreq },
+ 	{ "brcm,bcm6328", &bcm6328_cpufreq },

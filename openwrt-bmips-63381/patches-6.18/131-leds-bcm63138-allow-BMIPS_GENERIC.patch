@@ -1,0 +1,22 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] leds: bcm63138: Allow building for BMIPS_GENERIC
+
+The BCM63138 LED controller is also used by the BCM63381, a MIPS SoC
+supported by the BMIPS_GENERIC platform, and its binding already lists
+"brcm,bcm63381-leds" (with the "brcm,bcm63138-leds" fallback). The driver
+depends only on the ARM platforms and on the legacy BCM63XX MIPS
+platform, so it cannot be enabled on BMIPS_GENERIC kernels.
+
+Add BMIPS_GENERIC to its dependencies.
+---
+--- a/drivers/leds/blink/Kconfig
++++ b/drivers/leds/blink/Kconfig
+@@ -1,7 +1,7 @@
+ config LEDS_BCM63138
+ 	tristate "LED Support for Broadcom BCM63138 SoC"
+ 	depends on LEDS_CLASS
+-	depends on ARCH_BCMBCA || ARCH_BCM_5301X || BCM63XX || COMPILE_TEST
++	depends on ARCH_BCMBCA || ARCH_BCM_5301X || BCM63XX || BMIPS_GENERIC || COMPILE_TEST
+ 	depends on HAS_IOMEM
+ 	depends on OF
+ 	default ARCH_BCMBCA

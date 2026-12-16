@@ -1,0 +1,169 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] net: bcm6368-enetsw: quiesce vendor-left iuDMA (steer queues to rx0, halt+reset+park)
+
+Local, RAM-boot only, never upstream; dropped from RELEASE builds
+(tools/build788.sh removes 221-*.patch).
+
+Kexec from the BCM63381 vendor kernel leaves 4 RX + 4 TX iuDMA channels live
+and the switch steering IMP queues across RX 0/2/4/6. Steer all queues to RX 0
+(vendor default IUDMA_QUEUE_CTRL 0x688), then PKT_HALT, reset (DMA+0x34) and
+park every channel on a non-owned sink descriptor, at probe and at open, and
+log the vendor-left state before/after. Also round rx buffers to 64 bytes.
+---
+--- a/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
++++ b/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
+@@ -14,6 +14,7 @@
+ #include <linux/ethtool.h>
+ #include <linux/if_vlan.h>
+ #include <linux/interrupt.h>
++#include <linux/of.h>
+ #include <linux/of_clk.h>
+ #include <linux/of_net.h>
+ #include <linux/platform_device.h>
+@@ -680,6 +681,104 @@ static void bcm6368_enetsw_disable_dma(s
+ 	} while (limit--);
+ }
+ 
++/*
++ * BCM63381 kexec-from-stock DMA quiesce.
++ *
++ * The vendor kernel runs four RX (0/2/4/6) and four TX (1/3/5/7) iuDMA
++ * channels and programs the switch to spread IMP egress queues across the RX
++ * channels (switch page 0 reg 0xac, IUDMA_QUEUE_CTRL). This driver services
++ * only RX 0 / TX 1, so frames still steered to 2/4/6 are DMA'd through the
++ * vendor's rings into memory this kernel now owns (packet-count-driven
++ * corruption, then a hard hang). Do what the vendor driver does: steer every
++ * queue to channel 0 (vendor default 0x688), then PKT_HALT, hardware-reset
++ * (DMA + 0x34) and park every channel on a non-owned sink descriptor; never
++ * leave RSTART = 0, which makes a still-live channel fetch descriptors from
++ * physical address 0.
++ */
++#define BCM63381_SWITCH_PHYS		0x10080000
++#define BCM63381_SW_IUDMA_CTRL		0xa8
++#define BCM63381_SW_IUDMA_QCTRL		0xac
++#define BCM63381_IUDMA_QSEL_DEFAULT	0x00000688
++#define IUDMA_CHAN_RESET_REG		0x34
++
++static dma_addr_t bcm63381_sink_dma;
++
++static void bcm6368_enetsw_halt_chan(struct bcm6368_enetsw *priv, int chan)
++{
++	int limit = 1000;
++
++	dmac_writel(priv, DMAC_CHANCFG_PKTHALT_MASK, DMAC_CHANCFG_REG, chan);
++	while ((dma_readl(priv, DMAC_CHANCFG_REG, chan) &
++		DMAC_CHANCFG_EN_MASK) && --limit) {
++		dmac_writel(priv, DMAC_CHANCFG_PKTHALT_MASK,
++			    DMAC_CHANCFG_REG, chan);
++		udelay(1);
++	}
++	dmac_writel(priv, 0, DMAC_CHANCFG_REG, chan);
++}
++
++static void bcm6368_enetsw_dump_dma(struct bcm6368_enetsw *priv, int pass,
++				    const char *when)
++{
++	int i;
++
++	pr_info("enetsw-q%d %s: DMA_CFG=%08x\n", pass, when,
++		__raw_readl(priv->dma_base + DMA_CFG_REG));
++	for (i = 0; i < 8; i++)
++		pr_info("enetsw-q%d %s: ch%d cfg=%08x ir=%08x irm=%08x rstart=%08x st=%08x\n",
++			pass, when, i,
++			dma_readl(priv, DMAC_CHANCFG_REG, i),
++			dma_readl(priv, DMAC_IR_REG, i),
++			dma_readl(priv, DMAC_IRMASK_REG, i),
++			__raw_readl(priv->dma_sram + DMAS_RSTART_REG +
++				    i * DMA_CHAN_WIDTH),
++			__raw_readl(priv->dma_sram + DMAS_SRAM2_REG +
++				    i * DMA_CHAN_WIDTH));
++}
++
++static void bcm6368_enetsw_quiesce_dma(struct bcm6368_enetsw *priv)
++{
++	static int pass;
++	int i;
++
++	pass++;
++	bcm6368_enetsw_dump_dma(priv, pass, "before");
++	if (of_device_is_compatible(priv->pdev->dev.of_node,
++				    "brcm,bcm63381-enetsw")) {
++		void __iomem *sw = ioremap(BCM63381_SWITCH_PHYS, 0x100);
++
++		if (sw) {
++			pr_info("enetsw-q%d: sw IUDMA_CTRL=%08x IUDMA_QUEUE_CTRL=%08x (vendor-left)\n",
++				pass, __raw_readl(sw + BCM63381_SW_IUDMA_CTRL),
++				__raw_readl(sw + BCM63381_SW_IUDMA_QCTRL));
++			__raw_writel(BCM63381_IUDMA_QSEL_DEFAULT,
++				     sw + BCM63381_SW_IUDMA_QCTRL);
++			pr_info("enetsw-q%d: sw IUDMA_QUEUE_CTRL now %08x\n", pass,
++				__raw_readl(sw + BCM63381_SW_IUDMA_QCTRL));
++			iounmap(sw);
++		}
++		mdelay(2);
++	}
++
++	for (i = 0; i < 8; i++) {
++		dmac_writel(priv, 0, DMAC_IRMASK_REG, i);
++		bcm6368_enetsw_halt_chan(priv, i);
++	}
++	dma_writel(priv, 0xff, IUDMA_CHAN_RESET_REG);
++	udelay(10);
++	dma_writel(priv, 0, IUDMA_CHAN_RESET_REG);
++	for (i = 0; i < 8; i++) {
++		dmac_writel(priv, DMAC_IR_PKTDONE_MASK | DMAC_IR_BUFDONE_MASK |
++			    DMAC_IR_NOTOWNER_MASK, DMAC_IR_REG, i);
++		dmas_writel(priv, bcm63381_sink_dma, DMAS_RSTART_REG, i);
++		dmas_writel(priv, 0, DMAS_SRAM2_REG, i);
++		dmas_writel(priv, 0, DMAS_SRAM3_REG, i);
++		dmas_writel(priv, 0, DMAS_SRAM4_REG, i);
++	}
++	dma_writel(priv, 0, DMA_CFG_REG);
++	bcm6368_enetsw_dump_dma(priv, pass, "after");
++}
++
+ static int bcm6368_enetsw_open(struct net_device *ndev)
+ {
+ 	struct bcm6368_enetsw *priv = netdev_priv(ndev);
+@@ -699,9 +798,7 @@ static int bcm6368_enetsw_open(struct ne
+ 	 * may have left the channels running against old descriptor rings.
+ 	 * Stop them and the DMA engine before the rings are programmed.
+ 	 */
+-	bcm6368_enetsw_disable_dma(priv, priv->tx_chan);
+-	bcm6368_enetsw_disable_dma(priv, priv->rx_chan);
+-	dma_writel(priv, 0, DMA_CFG_REG);
++	bcm6368_enetsw_quiesce_dma(priv);
+ 
+ 	ret = request_irq(priv->irq_rx, bcm6368_enetsw_isr_dma,
+ 			  0, ndev->name, ndev);
+@@ -1017,6 +1114,19 @@ static int bcm6368_enetsw_probe(struct p
+ 	if (IS_ERR_OR_NULL(priv->dma_sram))
+ 		return PTR_ERR(priv->dma_sram);
+ 
++	/* stop vendor-left iuDMA before anything else runs (see quiesce) */
++	if (!bcm63381_sink_dma) {
++		struct bcm6368_enetsw_desc *sink;
++
++		sink = dmam_alloc_coherent(dev, sizeof(*sink),
++					   &bcm63381_sink_dma, GFP_KERNEL);
++		if (sink) {
++			sink->len_stat = DMADESC_WRAP_MASK;
++			sink->address = 0;
++		}
++	}
++	bcm6368_enetsw_quiesce_dma(priv);
++
+ 	priv->irq_rx = platform_get_irq_byname(pdev, "rx");
+ 	if (!priv->irq_rx)
+ 		return -ENODEV;
+@@ -1037,8 +1147,8 @@ static int bcm6368_enetsw_probe(struct p
+ 	priv->tx_ring_size = ENETSW_DEF_TX_DESC;
+ 	priv->copybreak = ENETSW_DEF_CPY_BREAK;
+ 
+-	priv->rx_buf_size = ALIGN(ENETSW_MAX_FRAME,
+-				  ENETSW_DMA_MAXBURST * 4);
++	/* iuDMA bursts are 64 bytes; vendor rounds rx buffers to 64 */
++	priv->rx_buf_size = ALIGN(ENETSW_MAX_FRAME, 64);
+ 
+ 	priv->rx_frag_size = ENETSW_FRAG_SIZE(priv->rx_buf_size);
+ 

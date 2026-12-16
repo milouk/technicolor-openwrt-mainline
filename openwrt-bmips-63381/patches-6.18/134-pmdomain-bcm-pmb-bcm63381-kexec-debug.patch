@@ -1,0 +1,66 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] pmdomain: bcm-pmb: BCM63381 kexec bring-up debug (local)
+
+Local, debug only, never upstream; dropped from RELEASE builds
+(tools/build788.sh removes 134-*.patch).
+
+1. Power-cycle the SWITCH domain on its first power-on. Reached by kexec
+   from the stock vendor kernel, the BCM63381 switch/EPHY block enters
+   mainline in whatever state the vendor left; an off/on cycle of the PMB
+   SWITCH domain is the 63381 equivalent of the 63268 switch reset line.
+   Only takes effect if a node references <&pmb BCM_PMB_SWITCH>, which
+   the TG788 DTS currently does not.
+
+2. Print, read-only, the BPCM ID word (and the +0x30/+0x40 control
+   words) of every BCM63381 BPCM device at probe. The low byte of the ID
+   is the device's own PMB address when PMB access works.
+---
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -236,6 +236,14 @@ static int bcm_pmb_power_on(struct gener
+ 	const struct bcm_pmb_pd_data *data = pd->data;
+ 	struct bcm_pmb *pmb = pd->pmb;
+ 
++	/*
++	 * DEBUG BCM63381 (local): power-cycle to reset the switch/EPHY block
++	 * that the kexec'd vendor kernel left running - otherwise the
++	 * uninitialised EPHYs flood the IMP/DMA with phantom RX.
++	 */
++	if (data->id == BCM_PMB_SWITCH)
++		bcm_pmb_power_off_device(pmb, data->bus, data->device);
++
+ 	switch (data->id) {
+ 	case BCM_PMB_PCIE0:
+ 	case BCM_PMB_PCIE1:
+@@ -334,6 +342,31 @@ static int bcm_pmb_probe(struct platform
+ 		return err;
+ 	}
+ 
++	/*
++	 * BCM63381 bring-up aid, read-only: the BPCM ID register (offset 0)
++	 * of each device, whose low byte is the device's own PMB address when
++	 * PMB access works, and the VDSL3 blocks' control words.
++	 */
++	if (of_device_is_compatible(dev->of_node, "brcm,bcm63381-pmb")) {
++		static const struct { const char *n; u8 bus, dev; } d[] = {
++			{ "usb2x", 0, 0 }, { "usb30", 0, 1 }, { "pcie0", 0, 2 },
++			{ "mips", 0, 3 }, { "memc", 0, 4 }, { "sar", 1, 8 },
++			{ "switch", 1, 9 }, { "pcm", 1, 10 }, { "periph", 1, 11 },
++			{ "vdsl3_mips", 1, 12 }, { "vdsl3_core", 1, 13 },
++		};
++		unsigned int i;
++		u32 id, w30, w40;
++
++		for (i = 0; i < ARRAY_SIZE(d); i++) {
++			int e1 = bcm_pmb_bpcm_read(pmb, d[i].bus, d[i].dev, 0x00, &id);
++			int e2 = bcm_pmb_bpcm_read(pmb, d[i].bus, d[i].dev, 0x30, &w30);
++			int e3 = bcm_pmb_bpcm_read(pmb, d[i].bus, d[i].dev, 0x40, &w40);
++
++			dev_info(dev, "bpcm %-10s bus %u dev %2u: id %08x (%d) +30 %08x (%d) +40 %08x (%d)\n",
++				 d[i].n, d[i].bus, d[i].dev, id, e1, w30, e2, w40, e3);
++		}
++	}
++
+ 	return 0;
+ }
+ 

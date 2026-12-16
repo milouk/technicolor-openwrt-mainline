@@ -1,0 +1,272 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] phy: bcm63xx-usbh: Add BCM63381 support
+
+The BCM63381 USB host PHY uses the BCM6318 register layout, but:
+- the swap control register of B0 and later holds 2-bit EHCI/OHCI swap
+  modes rather than the data/endian swap bits ("swap both" = 0x5);
+- power on needs the PHY PLL's LDO and bandgap powered and the UTMI and
+  PLL resets released, followed by two PHY register writes over MDIO
+  (Broadcom's bcm63381_manual_usb_ldo_start() and usb2_eye_fix());
+- the block has no clock gate and no reset line: it is powered through
+  the PMB.
+
+Add variant fields for the swap-mode encoding, the PLL/LDO power-on
+sequence and the MDIO fix-ups, a BCM63381 variant, and make the reset
+optional. Update the binding (no clocks/resets, power-domains required),
+and declare power-domains at the top level: it was only described inside
+a conditional, which "additionalProperties: false" rejects, so no node
+could carry it.
+
+The register values reproduce what the vendor kernel leaves on a
+TG788vac v3 (setup 0x10, swap mode 0x5, UTMI 0x00020002, LDO 0x7, last
+MDIO write 0x000ac6a0).
+---
+--- a/Documentation/devicetree/bindings/phy/brcm,bcm63xx-usbh-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/brcm,bcm63xx-usbh-phy.yaml
+@@ -18,6 +18,7 @@ properties:
+       - brcm,bcm6362-usbh-phy
+       - brcm,bcm6368-usbh-phy
+       - brcm,bcm63268-usbh-phy
++      - brcm,bcm63381-usbh-phy
+ 
+   reg:
+     maxItems: 1
+@@ -35,6 +36,9 @@ properties:
+   resets:
+     maxItems: 1
+ 
++  power-domains:
++    maxItems: 1
++
+   "#phy-cells":
+     const: 1
+ 
+@@ -43,28 +47,40 @@ additionalProperties: false
+ required:
+   - compatible
+   - reg
+-  - clocks
+-  - clock-names
+-  - resets
+   - "#phy-cells"
+ 
+-if:
+-  properties:
+-    compatible:
+-      enum:
+-        - brcm,bcm6318-usbh-phy
+-        - brcm,bcm6328-usbh-phy
+-        - brcm,bcm6362-usbh-phy
+-        - brcm,bcm63268-usbh-phy
+-then:
+-  properties:
+-    power-domains:
+-      maxItems: 1
+-  required:
+-    - power-domains
+-else:
+-  properties:
+-    power-domains: false
++allOf:
++  - if:
++      properties:
++        compatible:
++          const: brcm,bcm63381-usbh-phy
++    then:
++      description: The BCM63381 USB block has no clock gate or reset line;
++        it is powered through the PMB (power-domains).
++      properties:
++        clocks: false
++        clock-names: false
++        resets: false
++    else:
++      required:
++        - clocks
++        - clock-names
++        - resets
++  - if:
++      properties:
++        compatible:
++          enum:
++            - brcm,bcm6318-usbh-phy
++            - brcm,bcm6328-usbh-phy
++            - brcm,bcm6362-usbh-phy
++            - brcm,bcm63268-usbh-phy
++            - brcm,bcm63381-usbh-phy
++    then:
++      required:
++        - power-domains
++    else:
++      properties:
++        power-domains: false
+ 
+ examples:
+   - |
+@@ -76,3 +92,10 @@ examples:
+       resets = <&periph_rst 12>;
+       #phy-cells = <1>;
+     };
++  - |
++    usb-phy@1000c200 {
++      compatible = "brcm,bcm63381-usbh-phy";
++      reg = <0x1000c200 0x58>;
++      power-domains = <&pmb 4>;
++      #phy-cells = <1>;
++    };
+--- a/drivers/phy/broadcom/phy-bcm63xx-usbh.c
++++ b/drivers/phy/broadcom/phy-bcm63xx-usbh.c
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -92,6 +93,24 @@ struct bcm63xx_usbh_phy_variant {
+ 
+ 	/* UTMI Control 1 bits to set */
+ 	u32 utmictl1_dev_set;
++
++	/*
++	 * BCM63381 B0 and later: the swap control register holds 2-bit
++	 * EHCI/OHCI swap *modes* instead of the data/endian swap bits.
++	 * If swap_mode_mask is set, (val & ~mask) | set replaces the bits.
++	 */
++	u32 swap_mode_mask;
++	u32 swap_mode_set;
++
++	/*
++	 * BCM63381: the PHY PLL needs its LDO and bandgap powered and the
++	 * UTMI and PLL resets released at power on (pll_ldo_reg is an offset
++	 * from the register base), followed by PHY register writes over MDIO.
++	 */
++	bool pll_ldo_seq;
++	long pll_ldo_reg;
++	const u32 *mdio_fix;	/* (reg << 16) | val pairs */
++	unsigned int n_mdio_fix;
+ };
+ 
+ struct bcm63xx_usbh_phy {
+@@ -222,6 +241,39 @@ static const struct bcm63xx_usbh_phy_var
+ 	.utmictl1_dev_set = USBH_UC1_DEV_MODE_SEL,
+ };
+ 
++/* USB2 PHY "eye" adjustment (Broadcom bcm63381 usb2_eye_fix) */
++static const u32 usbh_bcm63381_mdio_fix[] = {
++	(0x1f << 16) | 0x80a0,	/* page select */
++	(0x0a << 16) | 0xc6a0,
++};
++
++static const struct bcm63xx_usbh_phy_variant usbh_bcm63381 = {
++	.regs = {
++		[USBH_BRT_CONTROL1] = -1,
++		[USBH_BRT_CONTROL2] = -1,
++		[USBH_BRT_STATUS1] = -1,
++		[USBH_BRT_STATUS2] = -1,
++		[USBH_UTMI_CONTROL1] = 0x2c,
++		[USBH_TEST_PORT_CONTROL] = 0x1c,
++		[USBH_PLL_CONTROL1] = 0x04,
++		[USBH_SWAP_CONTROL] = 0x0c,
++		[USBH_GENERIC_CONTROL] = -1,
++		[USBH_FRAME_ADJUST_VALUE] = 0x08,
++		[USBH_SETUP] = 0x00,
++		[USBH_MDIO] = 0x14,
++		[USBH_MDIO32] = 0x18,
++		[USBH_USB_SIM_CONTROL] = 0x20,
++	},
++	.setup_set = USBH_S_IOC,
++	.setup_clr = USBH_S_IPP,
++	.swap_mode_mask = 0xf,		/* EHCI mode [3:2], OHCI mode [1:0] */
++	.swap_mode_set = 0x5,		/* both: "swap both" (B0) */
++	.pll_ldo_seq = true,
++	.pll_ldo_reg = 0x40,
++	.mdio_fix = usbh_bcm63381_mdio_fix,
++	.n_mdio_fix = ARRAY_SIZE(usbh_bcm63381_mdio_fix),
++};
++
+ static inline bool usbh_has_reg(struct bcm63xx_usbh_phy *usbh, int reg)
+ {
+ 	return (usbh->variant->regs[reg] >= 0);
+@@ -265,7 +317,14 @@ static int bcm63xx_usbh_phy_init(struct
+ 	}
+ 
+ 	/* Configure to work in native CPU endian */
+-	if (usbh_has_reg(usbh, USBH_SWAP_CONTROL)) {
++	if (usbh_has_reg(usbh, USBH_SWAP_CONTROL) &&
++	    usbh->variant->swap_mode_mask) {
++		u32 val = usbh_readl(usbh, USBH_SWAP_CONTROL);
++
++		val &= ~usbh->variant->swap_mode_mask;
++		val |= usbh->variant->swap_mode_set;
++		usbh_writel(usbh, USBH_SWAP_CONTROL, val);
++	} else if (usbh_has_reg(usbh, USBH_SWAP_CONTROL)) {
+ 		u32 val = usbh_readl(usbh, USBH_SWAP_CONTROL);
+ 
+ 		val |= USBH_SC_EHCI_DATA_SWAP;
+@@ -315,9 +374,48 @@ static int bcm63xx_usbh_phy_init(struct
+ 	return 0;
+ }
+ 
++/* PHY register write over the MDIO interface: data, strobe (bit 25), clear */
++static void bcm63xx_usbh_mdio_write(struct bcm63xx_usbh_phy *usbh, u32 regval)
++{
++	usbh_writel(usbh, USBH_MDIO, regval);
++	usbh_writel(usbh, USBH_MDIO, regval | BIT(25));
++	usleep_range(1000, 2000);
++	usbh_writel(usbh, USBH_MDIO, regval);
++}
++
++/* BCM63381: Broadcom bcm63381_manual_usb_ldo_start() */
++static void bcm63381_usbh_pll_ldo_on(struct bcm63xx_usbh_phy *usbh)
++{
++	void __iomem *ldo = usbh->base + usbh->variant->pll_ldo_reg;
++	u32 pllc = usbh_readl(usbh, USBH_PLL_CONTROL1);
++
++	usbh_writel(usbh, USBH_PLL_CONTROL1, pllc & ~USBH_6318_PLLC_PLL_RESET);
++	usbh_writel(usbh, USBH_UTMI_CONTROL1, 0);
++	__raw_writel(BIT(2), ldo);				/* core ready */
++	pllc = usbh_readl(usbh, USBH_PLL_CONTROL1);
++	usbh_writel(usbh, USBH_PLL_CONTROL1, pllc | USBH_6318_PLLC_PLL_IDDQ_PWRDN);
++	usleep_range(10000, 11000);
++	usbh_writel(usbh, USBH_PLL_CONTROL1, pllc & ~USBH_6318_PLLC_PLL_IDDQ_PWRDN);
++	__raw_writel(__raw_readl(ldo) | BIT(0), ldo);	/* AFE LDO on */
++	__raw_writel(__raw_readl(ldo) | BIT(1), ldo);	/* AFE bandgap on */
++	usleep_range(1000, 2000);
++	usbh_writel(usbh, USBH_UTMI_CONTROL1, 0x00020002);	/* UTMI out of reset */
++	pllc = usbh_readl(usbh, USBH_PLL_CONTROL1);
++	usbh_writel(usbh, USBH_PLL_CONTROL1, pllc | USBH_6318_PLLC_PLL_RESET);
++	usleep_range(10000, 11000);
++}
++
+ static int bcm63xx_usbh_phy_power_on(struct phy *phy)
+ {
+ 	struct bcm63xx_usbh_phy *usbh = phy_get_drvdata(phy);
++	unsigned int i;
++
++	if (usbh->variant->pll_ldo_seq) {
++		bcm63381_usbh_pll_ldo_on(usbh);
++		for (i = 0; i < usbh->variant->n_mdio_fix; i++)
++			bcm63xx_usbh_mdio_write(usbh, usbh->variant->mdio_fix[i]);
++		return 0;
++	}
+ 
+ 	if (usbh_has_reg(usbh, USBH_PLL_CONTROL1)) {
+ 		u32 val = usbh_readl(usbh, USBH_PLL_CONTROL1);
+@@ -396,7 +494,7 @@ static int bcm63xx_usbh_phy_probe(struct
+ 	if (IS_ERR(usbh->base))
+ 		return PTR_ERR(usbh->base);
+ 
+-	usbh->reset = devm_reset_control_get_exclusive(dev, NULL);
++	usbh->reset = devm_reset_control_get_optional_exclusive(dev, NULL);
+ 	if (IS_ERR(usbh->reset)) {
+ 		if (PTR_ERR(usbh->reset) != -EPROBE_DEFER)
+ 			dev_err(dev, "failed to get reset\n");
+@@ -439,6 +537,7 @@ static const struct of_device_id bcm63xx
+ 	{ .compatible = "brcm,bcm6362-usbh-phy", .data = &usbh_bcm6368 },
+ 	{ .compatible = "brcm,bcm6368-usbh-phy", .data = &usbh_bcm6368 },
+ 	{ .compatible = "brcm,bcm63268-usbh-phy", .data = &usbh_bcm63268 },
++	{ .compatible = "brcm,bcm63381-usbh-phy", .data = &usbh_bcm63381 },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, bcm63xx_usbh_phy_ids);

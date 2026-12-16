@@ -1,0 +1,24 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] netconsole: init at late_initcall_sync so it runs after ip_auto_config
+
+Local, debug only, never upstream; dropped from RELEASE builds
+(tools/build788.sh removes 215-*.patch).
+
+Built-in netconsole configured from the kernel command line needs its target
+netdevice to be UP at init time (netpoll_setup fails otherwise and the target is
+dropped with no retry). On this board the management interface is brought up and
+addressed in-kernel by ip_auto_config (IP_PNP, from the ip= cmdline), which runs
+at late_initcall - the same level as netconsole. Because drivers/ links before
+net/, netconsole's late_initcall runs BEFORE ip_auto_config, so lan1 is not yet
+up and netconsole silently disables itself. Move netconsole to
+late_initcall_sync so it is ordered after all late_initcall (incl. ipconfig).
+---
+--- a/drivers/net/netconsole.c
++++ b/drivers/net/netconsole.c
+@@ -2040,5 +2040,5 @@ static void __exit cleanup_netconsole(vo
+  *
+  * late_initcall() and module_init() are identical if built as module.
+  */
+-late_initcall(init_netconsole);
++late_initcall_sync(init_netconsole);
+ module_exit(cleanup_netconsole);

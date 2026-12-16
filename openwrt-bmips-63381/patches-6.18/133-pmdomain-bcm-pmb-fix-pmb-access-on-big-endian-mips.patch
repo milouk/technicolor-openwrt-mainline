@@ -1,0 +1,79 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] pmdomain: bcm: bcm-pmb: Fix PMB master access on big-endian MIPS
+
+bpcm_rd() and bpcm_wr() access the PMB master registers (command, read
+data, write data) with readl()/writel(). On MIPS chips strapped for big
+endian, such as the BCM63381, these registers are in CPU-native byte
+order and readl()/writel() byte swap (SWAP_IO_SPACE), so every PMB
+command goes out scrambled: powering on a domain fails and its consumers
+are deferred forever.
+
+Use the raw accessors on big-endian MIPS, as bcm7038_wdt and other
+drivers for these SoCs do. The BPCM data payload is still converted by
+bcm-pmb according to the "big-endian" DT property, which such boards set.
+ARM users of the header (BCM63138 SMP bring-up) are unchanged.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0): all eleven BPCM devices
+answer with their own PMB address in their ID register, and the PCM
+power domain comes up.
+---
+--- a/include/linux/reset/bcm63xx_pmb.h
++++ b/include/linux/reset/bcm63xx_pmb.h
+@@ -13,6 +13,27 @@
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ 
++/*
++ * MIPS chips strapped for big endian (BCM63381) have the PMB master
++ * registers in CPU-native byte order, where readl()/writel() would byte
++ * swap.
++ */
++static inline u32 pmb_rdl(void __iomem *addr)
++{
++	if (IS_ENABLED(CONFIG_MIPS) && IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		return __raw_readl(addr);
++
++	return readl(addr);
++}
++
++static inline void pmb_wrl(u32 val, void __iomem *addr)
++{
++	if (IS_ENABLED(CONFIG_MIPS) && IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		__raw_writel(val, addr);
++	else
++		writel(val, addr);
++}
++
+ /* PMB Master controller register */
+ #define PMB_CTRL		0x00
+ #define  PMC_PMBM_START		(1 << 31)
+@@ -37,9 +58,9 @@ static inline int __bpcm_do_op(void __io
+ 	u32 cmd;
+ 
+ 	cmd = (PMC_PMBM_START | op | (addr & 0xff) << 12 | off);
+-	writel(cmd, master + PMB_CTRL);
++	pmb_wrl(cmd, master + PMB_CTRL);
+ 	do {
+-		cmd = readl(master + PMB_CTRL);
++		cmd = pmb_rdl(master + PMB_CTRL);
+ 		if (!(cmd & PMC_PMBM_START))
+ 			return 0;
+ 
+@@ -61,7 +82,7 @@ static inline int bpcm_rd(void __iomem *
+ 	int ret = 0;
+ 
+ 	ret = __bpcm_do_op(master, addr, off >> 2, PMC_PMBM_READ);
+-	*val = readl(master + PMB_RD_DATA);
++	*val = pmb_rdl(master + PMB_RD_DATA);
+ 
+ 	return ret;
+ }
+@@ -71,7 +92,7 @@ static inline int bpcm_wr(void __iomem *
+ {
+ 	int ret = 0;
+ 
+-	writel(val, master + PMB_WR_DATA);
++	pmb_wrl(val, master + PMB_WR_DATA);
+ 	ret = __bpcm_do_op(master, addr, off >> 2, PMC_PMBM_WRITE);
+ 
+ 	return ret;

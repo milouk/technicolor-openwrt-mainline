@@ -1,0 +1,39 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] net: bcm6368-enetsw: use larger rings and the default NAPI weight
+
+OpenWrt bmips driver (target/linux/bmips/files/), not a mainline one.
+
+With 64 RX / 32 TX descriptors and a NAPI weight of 16, a BCM63381 spends
+much of its time in per-packet interrupt and queue stop/wake overhead.
+The descriptors live in DRAM and the iuDMA flow-control thresholds are
+derived from the ring size, so nothing else depends on the old values:
+use 256 descriptors in each direction and the default NAPI weight (64).
+
+This applies to every SoC that uses this driver. The cost is memory: the
+RX ring keeps about 2 KiB of buffer per descriptor, so RX goes from about
+128 KiB to about 512 KiB per interface.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0).
+---
+--- a/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
++++ b/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
+@@ -39,8 +39,8 @@
+ 					 SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+ 
+ /* default number of descriptor */
+-#define ENETSW_DEF_RX_DESC		64
+-#define ENETSW_DEF_TX_DESC		32
++#define ENETSW_DEF_RX_DESC		256
++#define ENETSW_DEF_TX_DESC		256
+ #define ENETSW_DEF_CPY_BREAK		128
+ 
+ /* maximum burst len for dma (4 bytes unit) */
+@@ -1099,7 +1099,7 @@ static int bcm6368_enetsw_probe(struct p
+ 	ndev->min_mtu = ETH_ZLEN;
+ 	ndev->mtu = ETH_DATA_LEN;
+ 	ndev->max_mtu = ENETSW_MAX_MTU;
+-	netif_napi_add_weight(ndev, &priv->napi, bcm6368_enetsw_poll, 16);
++	netif_napi_add(ndev, &priv->napi, bcm6368_enetsw_poll);
+ 
+ 	ret = devm_register_netdev(dev, ndev);
+ 	if (ret) {

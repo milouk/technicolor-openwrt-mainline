@@ -1,0 +1,35 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] MIPS: BMIPS: Add BCM63381 support
+
+The BCM63381 (BMIPS4350, two threads) is a VDSL2 gateway SoC of the
+BCM63138 generation with a MIPS host. As on the BCM6368 family, the
+bootloader's CPU1 wait loop jumps to 0xa0000200 when CPU1 is released,
+so it can share bcm6368_quirks (bcm63xx_fixup_cpu1()).
+
+Add its compatible to the BMIPS SoC binding and to the quirk table.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0), with CPU1 released
+into the same 0xa0000200 path by a kexec park stub that mimics the
+bootloader loop; both threads come up. A direct boot from the bootloader
+has not been tested.
+---
+--- a/Documentation/devicetree/bindings/mips/brcm/soc.yaml
++++ b/Documentation/devicetree/bindings/mips/brcm/soc.yaml
+@@ -31,6 +31,7 @@ properties:
+       - brcm,bcm6368
+       - brcm,bcm63168
+       - brcm,bcm63268
++      - brcm,bcm63381
+       - brcm,bcm7125
+       - brcm,bcm7346
+       - brcm,bcm7358
+--- a/arch/mips/bmips/setup.c
++++ b/arch/mips/bmips/setup.c
+@@ -201,6 +201,7 @@ static const struct bmips_quirk bmips_qu
+ 	{ "brcm,bcm6368",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63168",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63268",		&bcm6368_quirks			},
++	{ "brcm,bcm63381",		&bcm6368_quirks			},
+ 	{ },
+ };
+ 

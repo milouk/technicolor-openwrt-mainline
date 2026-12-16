@@ -1,0 +1,103 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: bmips: add BCM63381 CPU frequency detection
+
+Extends OpenWrt's "mips: bmips: automatically detect CPU frequency"
+(patch 200), so it is carried in OpenWrt with that patch rather than
+sent to mainline on its own.
+
+The BCM63381 CPU runs from SYSPLL channel 0 (VCO 2400 MHz / mdiv; the
+strap table {300, 800, 480, 600} MHz is mdiv {8, 3, 5, 4}). The PLL sits
+behind the PMC, whose boot ROM answers BPCM read commands on its DQM
+mailbox. Add a bmips_cpufreq entry that reads ndiv/pdiv/mdiv over the
+mailbox and returns the real CPU clock, so the CP0 timer is right
+whatever the bootloader strapped. On a mailbox failure it returns 0 and
+the DT mips-hpt-frequency is used, as before.
+
+Tested on a Technicolor TG788vac v3: "brcm,bcm63381 detected @ 600 MHz".
+---
+--- a/arch/mips/bmips/setup.c
++++ b/arch/mips/bmips/setup.c
+@@ -421,6 +421,75 @@ static u32 bcm63268_cpufreq(void)
+ 	}
+ }
+ 
++/*
++ * BCM63381: the CPU clock is SYSPLL (PMB bus 0, device 6) channel 0 =
++ * VCO / mdiv. The VCO runs at 2400 MHz (50 MHz * 96 / 2); the CPU strap
++ * table {300, 800, 480, 600} MHz is mdiv {8, 3, 5, 4}. The PLL sits behind
++ * the PMC, whose boot ROM answers BPCM read commands on its DQM mailbox
++ * (request queue 0, reply queue 1); the frequency is read from the PLL so
++ * the CP0 timer matches the real clock. Any mailbox failure returns 0 and
++ * the DT mips-hpt-frequency is used instead.
++ */
++#define BCM63381_PMC_DQM_STS	((void __iomem *)CKSEG1ADDR(0x10201820))
++#define BCM63381_PMC_REQ(w)	((void __iomem *)CKSEG1ADDR(0x10201c00 + 4 * (w)))
++#define BCM63381_PMC_RPL(w)	((void __iomem *)CKSEG1ADDR(0x10201c10 + 4 * (w)))
++#define BCM63381_PMC_RPL_STS	BIT(1)
++#define BCM63381_PMC_RD_BPCM	11
++#define BCM63381_SYSPLL		6
++#define BCM63381_PLL_NDIV	7
++#define BCM63381_PLL_PDIV	8
++#define BCM63381_PLL_CH01	11
++#define BCM63381_CH0_MDIV	0xff
++
++static int __init bcm63381_pmc_bpcm(u8 cmd, u32 word, u32 val, u32 *out)
++{
++	static u8 msgid __initdata;
++	u32 r0, r2;
++	int i, w;
++
++	for (i = 0; i < 4 && (__raw_readl(BCM63381_PMC_DQM_STS) & BCM63381_PMC_RPL_STS); i++)
++		for (w = 0; w < 4; w++)
++			__raw_readl(BCM63381_PMC_RPL(w));
++
++	msgid = msgid == 0xff ? 1 : msgid + 1;
++	__raw_writel((msgid << 16) | cmd, BCM63381_PMC_REQ(0));
++	__raw_writel(BCM63381_SYSPLL << 10, BCM63381_PMC_REQ(1));	/* devAddr */
++	__raw_writel(word, BCM63381_PMC_REQ(2));
++	__raw_writel(val, BCM63381_PMC_REQ(3));			/* pushes */
++
++	for (i = 0; i < 1000000; i++)		/* udelay is not calibrated yet */
++		if (__raw_readl(BCM63381_PMC_DQM_STS) & BCM63381_PMC_RPL_STS)
++			break;
++	if (i == 1000000)
++		return -ETIMEDOUT;
++
++	r0 = __raw_readl(BCM63381_PMC_RPL(0));
++	__raw_readl(BCM63381_PMC_RPL(1));
++	r2 = __raw_readl(BCM63381_PMC_RPL(2));
++	__raw_readl(BCM63381_PMC_RPL(3));	/* last read pops the reply */
++	if (((r0 >> 16) & 0xff) != msgid || (r0 & 0xff) != cmd || ((r0 >> 8) & 0xff))
++		return -EIO;
++	if (out)
++		*out = r2;
++	return 0;
++}
++
++static u32 bcm63381_cpufreq(void)
++{
++	u32 ndiv, pdiv, ch01, vco;
++
++	if (bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_NDIV, 0, &ndiv) ||
++	    bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_PDIV, 0, &pdiv) ||
++	    bcm63381_pmc_bpcm(BCM63381_PMC_RD_BPCM, BCM63381_PLL_CH01, 0, &ch01))
++		return 0;
++	ndiv &= 0x3ff;
++	pdiv &= 0x7;
++	if (!ndiv || !pdiv || !(ch01 & BCM63381_CH0_MDIV))
++		return 0;
++	vco = 50 * ndiv / pdiv;			/* MHz */
++	return vco / (ch01 & BCM63381_CH0_MDIV) * 1000000;
++}
++
+ static const struct bmips_cpufreq bmips_cpufreq_list[] = {
+ 	{ "brcm,bcm6318", &bcm6318_cpufreq },
+ 	{ "brcm,bcm6328", &bcm6328_cpufreq },
+@@ -428,6 +497,7 @@ static const struct bmips_cpufreq bmips_
+ 	{ "brcm,bcm6362", &bcm6362_cpufreq },
+ 	{ "brcm,bcm6368", &bcm6368_cpufreq },
+ 	{ "brcm,bcm63268", &bcm63268_cpufreq },
++	{ "brcm,bcm63381", &bcm63381_cpufreq },
+ 	{ /* sentinel */ }
+ };
+ 

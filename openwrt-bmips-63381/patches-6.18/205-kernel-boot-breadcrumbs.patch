@@ -1,0 +1,52 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: kernel boot breadcrumbs for serial-free kexec debug (local)
+
+Local, debug only, never upstream; dropped from RELEASE builds
+(tools/build788.sh removes 205-*.patch).
+
+Serial-free kexec debug harness (2/3): kernel boot breadcrumbs.
+
+Writes the KXDB magic ('KXDB' 0x4b584442) and a stage number to phys 0x011f0000
+(KSEG1 0xa11f0000, uncached) at two early milestones, so after a watchdog WARM
+reset the stock side can read how far the mainline kernel got:
+  stage 3 = kernel_entry reached (arch/mips/kernel/head.S, t0/t1 only, never a0-a3)
+  stage 4 = start_kernel        (init/main.c)
+The loader writes stage 2 (lzma-loader patch) and kexec_tch writes stage 1.
+Addresses shared with the DTS ramoops/breadcrumb nodes and kexec-debug-read.sh.
+
+patches-6.18 patch for the 63381 build: copy into openwrt-bmips-63381/patches-6.18/
+and rebuild. Verified clean apply against linux-6.18.60; inserted asm assembles and
+the C compiles (mips32 BE).
+---
+--- a/arch/mips/kernel/head.S
++++ b/arch/mips/kernel/head.S
+@@ -89,6 +89,15 @@ NESTED(kernel_entry, 16, sp)			# kernel
+ 
+ 	setup_c0_status_pri
+ 
++	/* kexec serial-free debug breadcrumb: stage 3 = kernel_entry reached.
++	 * KXDB magic+stage to phys 0x011f0000 (KSEG1 0xa11f0000, uncached). t0/t1
++	 * only (reloaded below); never touches a0-a3 (fw args). */
++	li	t0, 0xa11f0000
++	li	t1, 0x4b584442
++	sw	t1, 0(t0)
++	li	t1, 3
++	sw	t1, 4(t0)
++
+ 	/* We might not get launched at the address the kernel is linked to,
+ 	   so we jump there.  */
+ 	PTR_LA	t0, 0f
+--- a/init/main.c
++++ b/init/main.c
+@@ -895,6 +895,11 @@ void start_kernel(void)
+ 	char *command_line;
+ 	char *after_dashes;
+ 
++	/* kexec serial-free debug breadcrumb: stage 4 = start_kernel.
++	 * phys 0x011f0000 via KSEG1 (uncached). Shared with kexec_tch + ramoops. */
++	*(volatile unsigned int *)(uintptr_t)0xa11f0000UL = 0x4b584442U;
++	*(volatile unsigned int *)(uintptr_t)0xa11f0004UL = 4U;
++
+ 	set_task_stack_end_magic(&init_task);
+ 	smp_setup_processor_id();
+ 	debug_objects_early_init();

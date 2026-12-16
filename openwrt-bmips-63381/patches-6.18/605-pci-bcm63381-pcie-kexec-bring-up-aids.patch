@@ -1,0 +1,164 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] pci: bcm63381-pcie: kexec bring-up aids (local)
+
+Local, RAM-boot only, never upstream. Split out of patch 604 so that
+patch stays in a submittable shape; with this applied the driver behaves
+exactly as the bring-up version that was proven on the TG788vac v3.
+
+ - pcie_bcm63381.adopt_link=1 (kernel command line): keep the link the
+   stock kernel trained (no PERST#, no SerDes writes) instead of
+   retraining it.
+ - Before any retrain, turn off Bus Master Enable and INTx of an
+   endpoint the stock kernel left live, using the bus number it left in
+   the root port, so stale RX DMA cannot run into this kernel's memory.
+ - Register dumps at probe ("found", "configured", "link down") and an
+   endpoint ID sanity check before the PCI core scans.
+---
+--- a/drivers/pci/controller/pcie-bcm63381.c
++++ b/drivers/pci/controller/pcie-bcm63381.c
+@@ -41,6 +41,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/sizes.h>
++#include <linux/swab.h>
+ #include <linux/types.h>
+ 
+ #include "../pci.h"
+@@ -132,6 +133,11 @@ static struct bcm63381_pcie bcm63381_pci
+ /* arch/mips/pci/fixup-bmips.c (OpenWrt): returned by pcibios_map_irq() */
+ extern int bmips_pci_irq;
+ 
++static bool adopt_link;
++module_param(adopt_link, bool, 0444);
++MODULE_PARM_DESC(adopt_link,
++		 "keep a link the previous kernel trained (no PERST#, no SerDes writes) instead of retraining it");
++
+ static inline u32 pcie_readl(struct bcm63381_pcie *pcie, u32 reg)
+ {
+ 	return __raw_readl(pcie->base + reg);
+@@ -353,6 +359,37 @@ static void bcm63381_pcie_serdes_war(str
+ 	}
+ }
+ 
++/*
++ * After a kexec, the endpoint can still be live with bus mastering on, and
++ * its RX DMA rings can point into memory this kernel now owns. Before
++ * anything else, turn off Bus Master Enable and INTx. Use the bus number
++ * the previous kernel left in the root port. pci_enable_device() clears
++ * INTx Disable again later.
++ */
++static void bcm63381_pcie_quiesce_ep(struct bcm63381_pcie *pcie)
++{
++	u32 sec = (pcie_readl(pcie, PCIE_RC_CFG_BUSES) >> 8) & 0xff;
++	u32 id, cmd;
++
++	if (!sec || !bcm63381_pcie_link_up(pcie))
++		return;
++
++	bcm63381_pcie_select(pcie, sec, 0);
++	id = pcie_readl(pcie, PCIE_EXT_CFG_DATA + PCI_VENDOR_ID);
++	if ((id & 0xffff) != PCI_VENDOR_ID_BROADCOM)
++		return;
++
++	cmd = pcie_readl(pcie, PCIE_EXT_CFG_DATA + PCI_COMMAND) & 0xffff;
++	/* the upper half is PCI_STATUS (RW1C): write zeroes there */
++	pcie_writel(pcie, (cmd & ~PCI_COMMAND_MASTER) | PCI_COMMAND_INTX_DISABLE,
++		    PCIE_EXT_CFG_DATA + PCI_COMMAND);
++	dev_info(pcie->dev, "old endpoint %04x:%04x on bus %u: command 0x%04x -> bus master off, INTx off\n",
++		 id & 0xffff, id >> 16, sec, cmd);
++
++	/* let in-flight DMA drain */
++	usleep_range(10000, 20000);
++}
++
+ static int bcm63381_pcie_retrain(struct bcm63381_pcie *pcie)
+ {
+ 	int i;
+@@ -436,6 +473,44 @@ static void bcm63381_pcie_setup(struct b
+ 	pcie_rmw(pcie, PCIE_RC_CFG_BUSES, 0x00ffffff, 0x00010100);
+ }
+ 
++static void bcm63381_pcie_dump(struct bcm63381_pcie *pcie, const char *when)
++{
++	dev_info(pcie->dev,
++		 "%s: rev %08x status %08x dl %08x lnk %08x buses %08x perst %d\n",
++		 when, pcie_readl(pcie, PCIE_MISC_REVISION),
++		 pcie_readl(pcie, PCIE_MISC_PCIE_STATUS),
++		 pcie_readl(pcie, PCIE_RC_DL_DL_STATUS),
++		 pcie_readl(pcie, PCIE_RC_CFG_LNKCTL_LNKSTA),
++		 pcie_readl(pcie, PCIE_RC_CFG_BUSES),
++		 pcie->perst ? reset_control_status(pcie->perst) : -1);
++	dev_info(pcie->dev,
++		 "%s: misc_ctrl %08x win0 %08x/%08x bar1 %08x ubus1 %08x endian %08x intr1 %08x/%08x\n",
++		 when, pcie_readl(pcie, PCIE_MISC_CTRL),
++		 pcie_readl(pcie, PCIE_MISC_MEM_WIN0_LO),
++		 pcie_readl(pcie, PCIE_MISC_MEM_WIN0_BASE_LIMIT),
++		 pcie_readl(pcie, PCIE_MISC_RC_BAR1_CONFIG_LO),
++		 pcie_readl(pcie, PCIE_MISC_UBUS_BAR1_CONFIG_REMAP),
++		 pcie_readl(pcie, PCIE_RC_CFG_VENDOR_SPECIFIC_REG1),
++		 pcie_readl(pcie, PCIE_CPU_INTR1_STATUS),
++		 pcie_readl(pcie, PCIE_CPU_INTR1_MASK_STATUS));
++}
++
++/* Sanity check of the config path before handing the bus to the PCI core */
++static void bcm63381_pcie_check_ep(struct bcm63381_pcie *pcie)
++{
++	u32 id;
++
++	bcm63381_pcie_select(pcie, 1, 0);
++	id = pcie_readl(pcie, PCIE_EXT_CFG_DATA + PCI_VENDOR_ID);
++
++	if ((id & 0xffff) == PCI_VENDOR_ID_BROADCOM)
++		dev_info(pcie->dev, "endpoint %04x:%04x\n", id & 0xffff, id >> 16);
++	else if ((swab32(id) & 0xffff) == PCI_VENDOR_ID_BROADCOM)
++		dev_warn(pcie->dev, "endpoint id 0x%08x looks byte-swapped\n", id);
++	else
++		dev_warn(pcie->dev, "endpoint id 0x%08x unexpected\n", id);
++}
++
+ static int bcm63381_pcie_parse_dma_ranges(struct bcm63381_pcie *pcie,
+ 					  struct device_node *np)
+ {
+@@ -515,21 +590,26 @@ static int bcm63381_pcie_probe(struct pl
+ 		return -ENODEV;
+ 	}
+ 	dev_dbg(dev, "RC %04x:%04x\n", id & 0xffff, id >> 16);
++	bcm63381_pcie_dump(pcie, "found");
+ 
+ 	/* config reads of absent functions: all-ones instead of a bus error */
+ 	pcie_rmw(pcie, PCIE_MISC_CTRL, 0, MISC_CTRL_CFG_READ_UR_MODE);
+ 
++	bcm63381_pcie_quiesce_ep(pcie);
++
+ 	up = bcm63381_pcie_link_up(pcie);
+-	if (!pcie->perst) {
+-		if (!up) {
+-			dev_err(dev, "link down and no 'perst' reset to train it\n");
+-			return -ENODEV;
+-		}
+-		dev_dbg(dev, "no 'perst' reset, keeping the trained link\n");
++	if (up && (adopt_link || !pcie->perst)) {
++		dev_info(dev, "keeping the trained link (%s)\n",
++			 adopt_link ? "adopt_link=1" : "no 'perst' reset");
++	} else if (!pcie->perst) {
++		dev_err(dev, "link down and no 'perst' reset to train it\n");
++		return -ENODEV;
+ 	} else {
++		dev_info(dev, "%s the link (PERST# cycle)\n",
++			 up ? "retraining" : "training");
+ 		ret = bcm63381_pcie_retrain(pcie);
+ 		if (ret) {
+-			dev_info(dev, "link down\n");
++			bcm63381_pcie_dump(pcie, "link down");
+ 			return -ENODEV;
+ 		}
+ 	}
+@@ -540,6 +620,8 @@ static int bcm63381_pcie_probe(struct pl
+ 	dev_info(dev, "link up, %s x%u\n",
+ 		 pci_speed_string(pcie_link_speed[lnksta & PCI_EXP_LNKSTA_CLS]),
+ 		 (lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
++	bcm63381_pcie_check_ep(pcie);
++	bcm63381_pcie_dump(pcie, "configured");
+ 
+ 	bmips_pci_irq = irq;
+ 	register_pci_controller(&bcm63381_pcie_controller);

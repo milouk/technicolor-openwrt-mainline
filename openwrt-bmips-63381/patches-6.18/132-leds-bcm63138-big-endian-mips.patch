@@ -1,0 +1,40 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] leds: bcm63138: Fix register access on big-endian MIPS
+
+On MIPS chips strapped for big endian, such as the BCM63381, the
+peripheral registers are in CPU-native byte order, and readl()/writel()
+byte swap every access (SWAP_IO_SPACE). Use the raw accessors there, as
+bcm7038_wdt and other drivers for these SoCs do.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0).
+---
+--- a/drivers/leds/blink/leds-bcm63138.c
++++ b/drivers/leds/blink/leds-bcm63138.c
+@@ -66,15 +66,26 @@ struct bcm63138_led {
+  * I/O access
+  */
+ 
++/*
++ * MIPS chips strapped for big endian, such as the BCM63381, configure the
++ * peripheral registers for CPU-native byte order, where readl()/writel()
++ * would byte swap.
++ */
+ static void bcm63138_leds_write(struct bcm63138_leds *leds, unsigned int reg,
+ 				u32 data)
+ {
+-	writel(data, leds->base + reg);
++	if (IS_ENABLED(CONFIG_MIPS) && IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		__raw_writel(data, leds->base + reg);
++	else
++		writel(data, leds->base + reg);
+ }
+ 
+ static unsigned long bcm63138_leds_read(struct bcm63138_leds *leds,
+ 					unsigned int reg)
+ {
++	if (IS_ENABLED(CONFIG_MIPS) && IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		return __raw_readl(leds->base + reg);
++
+ 	return readl(leds->base + reg);
+ }
+ 

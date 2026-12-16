@@ -1,0 +1,39 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] irqchip/bcm6345-l1: Use handle_level_irq() as the flow handler
+
+The L1 controller multiplexes ordinary level-triggered peripheral
+interrupts (UART, Ethernet DMA, PCIe, ...), each routed to exactly one
+CPU, but the driver installs handle_percpu_irq() for them. That flow is
+meant for true per-CPU interrupts and skips the generic IRQ state
+handling:
+
+ - It never looks at IRQD_IRQ_DISABLED. disable_irq() is lazy and the
+   chip has no .irq_disable, so the line is only masked by the flow
+   handler on its next occurrence; with handle_percpu_irq() that never
+   happens and the action keeps running while the IRQ is "disabled".
+ - It never sets IRQD_IRQ_INPROGRESS, so synchronize_irq() and
+   free_irq() do not wait for a handler that is still running on the
+   other CPU.
+ - It never masks the line while the handler runs, so the spurious IRQ
+   detector cannot shut down a stuck line either.
+
+Seen on a BCM63381 during bring-up, where disable_irq() could not stop
+an Ethernet RX DMA interrupt storm and the CPU never left the handler.
+
+The chip already implements .irq_mask/.irq_unmask, so use
+handle_level_irq(), the flow the sibling bcm7038-l1 driver uses for the
+same kind of controller.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0).
+---
+--- a/drivers/irqchip/irq-bcm6345-l1.c
++++ b/drivers/irqchip/irq-bcm6345-l1.c
+@@ -327,7 +327,7 @@ static int bcm6345_l1_map(struct irq_dom
+ 			  irq_hw_number_t hw_irq)
+ {
+ 	irq_set_chip_and_handler(virq,
+-		&bcm6345_l1_irq_chip, handle_percpu_irq);
++		&bcm6345_l1_irq_chip, handle_level_irq);
+ 	irq_set_chip_data(virq, d->host_data);
+ 	irqd_set_single_target(irq_desc_get_irq_data(irq_to_desc(virq)));
+ 	return 0;

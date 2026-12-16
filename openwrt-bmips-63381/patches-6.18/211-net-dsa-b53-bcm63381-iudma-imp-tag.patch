@@ -1,0 +1,87 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] net: dsa: b53: Program the BCM63381 iuDMA IMP tag setting
+
+On the BCM63381 the IMP port is an integrated iuDMA interface whose
+IUDMA_CTRL register (Control page, 0xa8) has a TX_MII_TAG_DIS bit that
+strips the Broadcom tag from frames sent to the CPU. b53 never programs
+it, so the driver depends on the value the bootloader or a previous
+kernel left. The vendor firmware leaves it set (IUDMA_CTRL = 0x1380): the
+CPU then receives untagged frames, tag_brcm_legacy cannot assign them to
+a user port and drops them, and only transmit works.
+
+Clear the bit when Broadcom tags are in use and set it otherwise, next
+to the rest of the IMP tag setup in b53_brcm_hdr_setup(). The register
+exists only on switches with the "brcm,bcm63381-switch" compatible, which
+the binding now lists.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0): LAN traffic now flows
+in both directions.
+---
+--- a/drivers/net/dsa/b53/b53_common.c
++++ b/drivers/net/dsa/b53/b53_common.c
+@@ -777,6 +777,21 @@ void b53_brcm_hdr_setup(struct dsa_switc
+ 		hdr_ctl |= GC_FRM_MGMT_PORT_M;
+ 	b53_write8(dev, B53_MGMT_PAGE, B53_GLOBAL_CONFIG, hdr_ctl);
+ 
++	/* Switches with an integrated iuDMA IMP interface (BCM63381) can
++	 * strip the Broadcom tag from frames sent to the CPU; DSA needs it
++	 * to assign them to a user port.
++	 */
++	if (dev->iudma_ctrl) {
++		u32 iudma;
++
++		b53_read32(dev, B53_CTRL_PAGE, B53_IUDMA_CTRL, &iudma);
++		if (tag_en)
++			iudma &= ~IUDMA_CTRL_TX_MII_TAG_DIS;
++		else
++			iudma |= IUDMA_CTRL_TX_MII_TAG_DIS;
++		b53_write32(dev, B53_CTRL_PAGE, B53_IUDMA_CTRL, iudma);
++	}
++
+ 	/* B53_BRCM_HDR not present on devices with legacy tags */
+ 	if (dev->tag_protocol == DSA_TAG_PROTO_BRCM_LEGACY ||
+ 	    dev->tag_protocol == DSA_TAG_PROTO_BRCM_LEGACY_FCS)
+--- a/drivers/net/dsa/b53/b53_mmap.c
++++ b/drivers/net/dsa/b53/b53_mmap.c
+@@ -444,6 +444,7 @@ static int b53_mmap_probe(struct platfor
+ 		return -ENOMEM;
+ 
+ 	dev->pdata = pdata;
++	dev->iudma_ctrl = of_device_is_compatible(np, "brcm,bcm63381-switch");
+ 
+ 	platform_set_drvdata(pdev, dev);
+ 
+--- a/drivers/net/dsa/b53/b53_priv.h
++++ b/drivers/net/dsa/b53/b53_priv.h
+@@ -152,6 +152,8 @@ struct b53_device {
+ 	u8 num_arl_bins;
+ 	u16 num_arl_buckets;
+ 	enum dsa_tag_protocol tag_protocol;
++	/* IMP port is an integrated iuDMA interface with B53_IUDMA_CTRL */
++	bool iudma_ctrl;
+ 
+ 	/* used ports mask */
+ 	u16 enabled_ports;
+--- a/drivers/net/dsa/b53/b53_regs.h
++++ b/drivers/net/dsa/b53/b53_regs.h
+@@ -175,6 +175,10 @@
+ /* Fast Aging VID Control register (16 bit) */
+ #define B53_FAST_AGE_VID_CTRL		0x8a
+ 
++/* IUDMA Control register (32 bit, BCM63381 iuDMA IMP interface) */
++#define B53_IUDMA_CTRL			0xa8
++#define   IUDMA_CTRL_TX_MII_TAG_DIS	BIT(12)
++
+ /*************************************************************************
+  * Status Page registers
+  *************************************************************************/
+--- a/Documentation/devicetree/bindings/net/dsa/brcm,b53.yaml
++++ b/Documentation/devicetree/bindings/net/dsa/brcm,b53.yaml
+@@ -64,6 +64,7 @@ properties:
+               - brcm,bcm6362-switch
+               - brcm,bcm6368-switch
+               - brcm,bcm63268-switch
++              - brcm,bcm63381-switch
+           - const: brcm,bcm63xx-switch
+ 
+   brcm,gpio-ctrl:

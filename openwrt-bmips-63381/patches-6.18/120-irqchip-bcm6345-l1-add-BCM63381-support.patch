@@ -1,0 +1,301 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] irqchip/bcm6345-l1: Add BCM63381 support
+
+The BCM63381 (BMIPS4350, two threads) has the L1 interrupt controller of
+the BCM63xx family, but with a different register layout: a single status
+block shared by both threads (PERF + 0x10 IrqStatus, PERF + 0x18
+ExtIrqStatus) and one block of enable words per thread (PERF + 0x20 +
+n * 0x20: IrqMask, ExtIrqMask). Both are made of native endian 64-bit
+registers, so their word order also differs from the BCM6368/BCM63268
+per-CPU enable + status blocks.
+
+Add a "brcm,bcm63381-l1-intc" compatible whose first reg entry is the
+shared status block, followed by one enable block per CPU. The pending
+IRQs of a CPU are the shared status ANDed with that CPU's enable words,
+as in the Broadcom BCM63381 kernel (arch/mips/bcm963xx/irq.c).
+
+The bootloader or a previous kernel can leave IRQs routed to a thread
+that this kernel never brings up (nosmp, maxcpus=1), so mask every
+enable block described in DT at init, not only those of the possible
+CPUs.
+
+The binding also gains "#address-cells" (0), which the controller needs
+as the parent of an interrupt-map (the BCM63381 PCIe root complex maps
+its INTx there).
+
+Register layout: Broadcom 63381_map_part.h (PerfControl, IrqControl_t).
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0), with both threads
+online and with nosmp.
+---
+--- a/Documentation/devicetree/bindings/interrupt-controller/brcm,bcm6345-l1-intc.yaml
++++ b/Documentation/devicetree/bindings/interrupt-controller/brcm,bcm6345-l1-intc.yaml
+@@ -39,17 +39,29 @@ description: >
+   The driver operates in native CPU endian by default, there is no support for
+   specifying an alternative endianness.
+ 
++  The BCM63381 variant has a single set of status words shared by all CPUs
++  and one set of enable words per CPU, each laid out as native endian 64-bit
++  registers. Its first reg entry is the shared status block, followed by one
++  enable block per CPU.
++
+ properties:
+   compatible:
+-    const: brcm,bcm6345-l1-intc
++    enum:
++      - brcm,bcm6345-l1-intc
++      - brcm,bcm63381-l1-intc
+ 
+   reg:
+-    description: One entry per CPU core
++    description:
++      One entry per CPU core. On BCM63381 the first entry is the status
++      block shared by all CPU cores, followed by one enable block per core.
+     minItems: 1
+-    maxItems: 2
++    maxItems: 3
+ 
+   interrupt-controller: true
+ 
++  "#address-cells":
++    const: 0
++
+   "#interrupt-cells":
+     const: 1
+ 
+@@ -65,6 +77,21 @@ required:
+   - '#interrupt-cells'
+   - interrupts
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: brcm,bcm63381-l1-intc
++    then:
++      properties:
++        reg:
++          minItems: 2
++    else:
++      properties:
++        reg:
++          maxItems: 2
++
+ additionalProperties: false
+ 
+ examples:
+@@ -76,6 +103,19 @@ examples:
+ 
+         interrupt-controller;
+         #interrupt-cells = <1>;
++
++        interrupts = <2>, <3>;
++    };
++
++  - |
++    interrupt-controller@10000010 {
++        compatible = "brcm,bcm63381-l1-intc";
++        reg = <0x10000010 0x10>,
++              <0x10000020 0x10>,
++              <0x10000040 0x10>;
++
++        interrupt-controller;
++        #interrupt-cells = <1>;
+ 
+         interrupts = <2>, <3>;
+     };
+--- a/drivers/irqchip/irq-bcm6345-l1.c
++++ b/drivers/irqchip/irq-bcm6345-l1.c
+@@ -43,6 +43,28 @@
+  *
+  * IRQs are numbered in CPU native endian order
+  * (which is big-endian in these examples)
++ *
++ * The BCM63381 has a single status block shared by all CPUs and one block
++ * of enable words per CPU. Both are made of two native endian 64-bit
++ * registers (IRQs 0-63, then IRQs 64-127):
++ *
++ * BCM63381:
++ *   0x1000_0010: W1_STATUS		IRQs 32-63
++ *   0x1000_0014: W0_STATUS		IRQs 0-31
++ *   0x1000_0018: W3_STATUS		IRQs 96-127
++ *   0x1000_001c: W2_STATUS		IRQs 64-95
++ *   0x1000_0020: CPU0_W1_ENABLE
++ *   0x1000_0024: CPU0_W0_ENABLE
++ *   0x1000_0028: CPU0_W3_ENABLE
++ *   0x1000_002c: CPU0_W2_ENABLE
++ *   0x1000_0040: CPU1_W1_ENABLE
++ *   0x1000_0044: CPU1_W0_ENABLE
++ *   0x1000_0048: CPU1_W3_ENABLE
++ *   0x1000_004c: CPU1_W2_ENABLE
++ *
++ * The first reg entry is the shared status block, followed by one enable
++ * block per CPU. The pending IRQs of a CPU are the shared status ANDed with
++ * that CPU's enable words.
+  */
+ 
+ #define pr_fmt(fmt)	KBUILD_MODNAME	": " fmt
+@@ -78,6 +100,8 @@ struct bcm6345_l1_chip {
+ 	struct irq_domain	*domain;
+ 	struct cpumask		cpumask;
+ 	struct bcm6345_l1_cpu	*cpus[NR_CPUS];
++	/* BCM63381: status words shared by all CPUs (NULL otherwise) */
++	void __iomem		*shared_status;
+ };
+ 
+ struct bcm6345_l1_cpu {
+@@ -87,9 +111,21 @@ struct bcm6345_l1_cpu {
+ 	u32			enable_cache[];
+ };
+ 
++/* BCM63381: word offset inside a block of native endian 64-bit registers */
++static inline unsigned int reg_word64(unsigned int word)
++{
++#ifdef __BIG_ENDIAN
++	return (word ^ 1) * sizeof(u32);
++#else
++	return word * sizeof(u32);
++#endif
++}
++
+ static inline unsigned int reg_enable(struct bcm6345_l1_chip *intc,
+ 					   unsigned int word)
+ {
++	if (intc->shared_status)
++		return reg_word64(word);
+ #ifdef __BIG_ENDIAN
+ 	return (1 * intc->n_words - word - 1) * sizeof(u32);
+ #else
+@@ -127,7 +163,12 @@ static void bcm6345_l1_irq_handle(struct
+ 		unsigned long pending;
+ 		irq_hw_number_t hwirq;
+ 
+-		pending = __raw_readl(cpu->map_base + reg_status(intc, idx));
++		if (intc->shared_status)
++			pending = __raw_readl(intc->shared_status +
++					      reg_word64(idx));
++		else
++			pending = __raw_readl(cpu->map_base +
++					      reg_status(intc, idx));
+ 		pending &= __raw_readl(cpu->map_base + reg_enable(intc, idx));
+ 
+ 		for_each_set_bit(hwirq, &pending, IRQS_PER_WORD) {
+@@ -228,10 +269,18 @@ static int __init bcm6345_l1_init_one(st
+ 	struct bcm6345_l1_cpu *cpu;
+ 	unsigned int i, n_words;
+ 
+-	if (of_address_to_resource(dn, idx, &res))
+-		return -EINVAL;
+-	sz = resource_size(&res);
+-	n_words = sz / REG_BYTES_PER_IRQ_WORD;
++	if (intc->shared_status) {
++		/* reg 0 is the shared status, CPU enable blocks follow */
++		if (of_address_to_resource(dn, idx + 1, &res))
++			return -EINVAL;
++		sz = resource_size(&res);
++		n_words = sz / sizeof(u32);
++	} else {
++		if (of_address_to_resource(dn, idx, &res))
++			return -EINVAL;
++		sz = resource_size(&res);
++		n_words = sz / REG_BYTES_PER_IRQ_WORD;
++	}
+ 
+ 	if (!intc->n_words)
+ 		intc->n_words = n_words;
+@@ -289,8 +338,43 @@ static const struct irq_domain_ops bcm63
+ 	.map			= bcm6345_l1_map,
+ };
+ 
+-static int __init bcm6345_l1_of_init(struct device_node *dn,
+-			      struct device_node *parent)
++/*
++ * BCM63381: the bootloader or a previous kernel (kexec) may have left IRQs
++ * enabled on a CPU that this kernel will never bring up (e.g. "nosmp").
++ * Mask every enable block described in DT, not only the possible CPUs.
++ */
++static int __init bcm63381_l1_init_shared(struct device_node *dn,
++					  struct bcm6345_l1_chip *intc)
++{
++	struct resource res;
++	unsigned int i, w;
++
++	if (of_address_to_resource(dn, 0, &res))
++		return -EINVAL;
++
++	intc->n_words = resource_size(&res) / sizeof(u32);
++	intc->shared_status = ioremap(res.start, resource_size(&res));
++	if (!intc->shared_status)
++		return -ENOMEM;
++
++	for (i = 1; !of_address_to_resource(dn, i, &res); i++) {
++		void __iomem *base;
++
++		if (resource_size(&res) != intc->n_words * sizeof(u32))
++			return -EINVAL;
++
++		base = ioremap(res.start, resource_size(&res));
++		if (!base)
++			return -ENOMEM;
++		for (w = 0; w < intc->n_words; w++)
++			__raw_writel(0, base + reg_word64(w));
++		iounmap(base);
++	}
++
++	return 0;
++}
++
++static int __init bcm6345_l1_init(struct device_node *dn, bool shared_status)
+ {
+ 	struct bcm6345_l1_chip *intc;
+ 	unsigned int idx;
+@@ -300,6 +384,12 @@ static int __init bcm6345_l1_of_init(str
+ 	if (!intc)
+ 		return -ENOMEM;
+ 
++	if (shared_status) {
++		ret = bcm63381_l1_init_shared(dn, intc);
++		if (ret)
++			goto out_unmap;
++	}
++
+ 	for_each_possible_cpu(idx) {
+ 		ret = bcm6345_l1_init_one(dn, idx, intc);
+ 		if (ret)
+@@ -324,8 +414,9 @@ static int __init bcm6345_l1_of_init(str
+ 		goto out_unmap;
+ 	}
+ 
+-	pr_info("registered BCM6345 L1 intc (IRQs: %d)\n",
+-			IRQS_PER_WORD * intc->n_words);
++	pr_info("registered %s L1 intc (IRQs: %d)\n",
++		shared_status ? "BCM63381" : "BCM6345",
++		IRQS_PER_WORD * intc->n_words);
+ 	for_each_cpu(idx, &intc->cpumask) {
+ 		struct bcm6345_l1_cpu *cpu = intc->cpus[idx];
+ 
+@@ -345,8 +436,23 @@ out_unmap:
+ 		}
+ 	}
+ out_free:
++	if (intc->shared_status)
++		iounmap(intc->shared_status);
+ 	kfree(intc);
+ 	return ret;
+ }
+ 
++static int __init bcm6345_l1_of_init(struct device_node *dn,
++				     struct device_node *parent)
++{
++	return bcm6345_l1_init(dn, false);
++}
++
++static int __init bcm63381_l1_of_init(struct device_node *dn,
++				      struct device_node *parent)
++{
++	return bcm6345_l1_init(dn, true);
++}
++
+ IRQCHIP_DECLARE(bcm6345_l1, "brcm,bcm6345-l1-intc", bcm6345_l1_of_init);
++IRQCHIP_DECLARE(bcm63381_l1, "brcm,bcm63381-l1-intc", bcm63381_l1_of_init);

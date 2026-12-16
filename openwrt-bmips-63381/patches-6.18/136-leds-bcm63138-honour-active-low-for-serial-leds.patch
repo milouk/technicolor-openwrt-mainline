@@ -1,0 +1,27 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] leds: bcm63138: Honour active-low for serial LEDs
+
+The driver programs the per-LED polarity only in the parallel LED
+polarity register. The serial LED polarity register is cleared at probe
+and never set again, so "active-low" has no effect on an LED that is
+driven through the serial shifter: every serial LED behaves as
+active-low.
+
+Set the serial polarity bit of each LED together with the parallel one.
+Boards that mark their serial LEDs active-low (the only in-tree user,
+bcm6846-genexis-xg6846b, does) keep the same register value.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0), whose panel LEDs are
+active-high LEDs behind the serial shifter.
+---
+--- a/drivers/leds/blink/leds-bcm63138.c
++++ b/drivers/leds/blink/leds-bcm63138.c
+@@ -254,6 +254,8 @@ static void bcm63138_leds_create_led(str
+ 	bit = BIT(led->pin);
+ 	bcm63138_leds_update_bits(leds, BCM63138_PARALLEL_LED_POLARITY, bit,
+ 				  led->active_low ? 0 : bit);
++	bcm63138_leds_update_bits(leds, BCM63138_SERIAL_LED_POLARITY, bit,
++				  led->active_low ? 0 : bit);
+ 	bcm63138_leds_update_bits(leds, BCM63138_HW_LED_EN, bit, 0);
+ 	bcm63138_leds_set_flash_rate(leds, led, 0);
+ 	bcm63138_leds_enable_led(leds, led, led->cdev.brightness);

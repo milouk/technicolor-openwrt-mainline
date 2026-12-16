@@ -1,0 +1,56 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] leds: bcm63138: Add brcm,keep-boot-config
+
+The driver clears the hardware LED enables and both polarity registers at
+probe. On boards where the bootloader has set up LEDs that are driven by
+hardware (for example Ethernet link/activity LEDs wired to the switch),
+those LEDs then stop working, although they are not described in DT and
+the driver never touches them otherwise.
+
+Add an optional "brcm,keep-boot-config" property that keeps
+HW_LED_EN and the serial/parallel polarity registers as the bootloader
+left them. Each LED described in DT still takes over its own bits when it
+is created.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0), whose bootloader sets
+up the serial shifter, the polarities and hardware-driven LEDs.
+---
+--- a/Documentation/devicetree/bindings/leds/leds-bcm63138.yaml
++++ b/Documentation/devicetree/bindings/leds/leds-bcm63138.yaml
+@@ -51,6 +51,13 @@ properties:
+       shifters give 16 LEDs etc, but the hardware supports any odd number of
+       registers. If left unspecified, the hardware boot-time default is used.
+ 
++  brcm,keep-boot-config:
++    type: boolean
++    description:
++      Keep the controller configuration left by the bootloader (LEDs driven
++      by hardware activity, serial/parallel polarity) instead of resetting it
++      at probe, so LEDs not described as children keep working.
++
+ patternProperties:
+   "^led@[a-f0-9]+$":
+     type: object
+--- a/drivers/leds/blink/leds-bcm63138.c
++++ b/drivers/leds/blink/leds-bcm63138.c
+@@ -294,9 +294,17 @@ static int bcm63138_leds_probe(struct pl
+ 	bcm63138_leds_write(leds, BCM63138_GLB_CTRL,
+ 			    BCM63138_GLB_CTRL_SERIAL_LED_DATA_PPOL |
+ 			    BCM63138_GLB_CTRL_SERIAL_LED_EN_POL);
+-	bcm63138_leds_write(leds, BCM63138_HW_LED_EN, 0);
+-	bcm63138_leds_write(leds, BCM63138_SERIAL_LED_POLARITY, 0);
+-	bcm63138_leds_write(leds, BCM63138_PARALLEL_LED_POLARITY, 0);
++	/*
++	 * With brcm,keep-boot-config, keep the bootloader's hardware LED
++	 * enables and polarities, so LEDs driven by hardware (e.g. switch
++	 * link/activity) and not described in DT keep working. Each LED
++	 * described in DT takes its own bits over when it is created.
++	 */
++	if (!of_property_read_bool(np, "brcm,keep-boot-config")) {
++		bcm63138_leds_write(leds, BCM63138_HW_LED_EN, 0);
++		bcm63138_leds_write(leds, BCM63138_SERIAL_LED_POLARITY, 0);
++		bcm63138_leds_write(leds, BCM63138_PARALLEL_LED_POLARITY, 0);
++	}
+ 
+ 	for_each_available_child_of_node_scoped(np, child) {
+ 		bcm63138_leds_create_led(leds, child);

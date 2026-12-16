@@ -1,0 +1,100 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: bmips: BCM63381 kexec CPU1 release (local)
+
+Local, RAM-boot only. The TG788vac v3 is booted by kexec from the vendor
+kernel, whose kexec_tch module (tp1_release=1) leaves CPU1 polling a
+release word in a reserved page named by DT /chosen "brcm,tp1-park":
+"GO!!" makes it jump to 0xa0000200 like the bootloader's CPU1 loop,
+"HALT" puts it to sleep. Replace bcm6368_quirks for the BCM63381 with a
+quirk that honours "nosmp" early (early params are not parsed yet) and
+releases a parked CPU1 after bcm63xx_fixup_cpu1(). Same handshake as the
+TG789vac v2's patch 208.
+---
+--- a/arch/mips/bmips/setup.c
++++ b/arch/mips/bmips/setup.c
+@@ -191,6 +191,76 @@ static void bcm6368_quirks(void)
+ 	bcm63xx_fixup_cpu1();
+ }
+ 
++static bool __init bmips_cmdline_has(const char *opt)
++{
++	const char *p = boot_command_line;
++	size_t len = strlen(opt);
++
++	while ((p = strstr(p, opt))) {
++		if ((p == boot_command_line || p[-1] == ' ') &&
++		    (p[len] == '\0' || p[len] == ' '))
++			return true;
++		p += len;
++	}
++
++	return false;
++}
++
++/*
++ * After a kexec from the vendor kernel, its kexec_tch module (tp1_release=1)
++ * leaves CPU1 polling a release word in a reserved page whose address the DT
++ * gives as /chosen "brcm,tp1-park": "GO!!" makes CPU1 jump to 0xa0000200 like
++ * the bootloader's CPU1 loop does, "HALT" puts it to sleep. The page starts
++ * with "PARK" once CPU1 is there.
++ */
++#define BCM63381_TP1_PARKED	0x5041524b	/* "PARK" */
++#define BCM63381_TP1_GO		0x474f2121	/* "GO!!" */
++#define BCM63381_TP1_HALT	0x48414c54	/* "HALT" */
++
++static void __iomem * __init bcm63381_tp1_park(void)
++{
++	const __be32 *prop;
++	void __iomem *park;
++	int chosen, len;
++
++	chosen = of_get_flat_dt_subnode_by_name(of_get_flat_dt_root(), "chosen");
++	if (chosen < 0)
++		return NULL;
++	prop = of_get_flat_dt_prop(chosen, "brcm,tp1-park", &len);
++	if (!prop || len < 4)
++		return NULL;
++
++	park = (void __iomem *)CKSEG1ADDR(be32_to_cpup(prop));
++	return __raw_readl(park) == BCM63381_TP1_PARKED ? park : NULL;
++}
++
++static void __init bcm63381_quirks(void)
++{
++	void __iomem *park = bcm63381_tp1_park();
++
++	/*
++	 * Early params are not parsed yet when the quirks run, so honour
++	 * "nosmp" here and leave CPU1 asleep.
++	 */
++	if (bmips_cmdline_has("nosmp")) {
++		bmips_smp_enabled = 0;
++		if (park)
++			__raw_writel(BCM63381_TP1_HALT, park + 8);
++		return;
++	}
++
++	/*
++	 * bcm63xx_fixup_cpu1() puts bmips_smp_movevec at 0xa0000200 for a CPU1
++	 * waiting in the bootloader's loop; a kexec-parked CPU1 is released to
++	 * the same place.
++	 */
++	bcm63xx_fixup_cpu1();
++	if (park) {
++		__sync();
++		__raw_writel(BCM63381_TP1_GO, park + 8);
++	}
++}
++
+ static const struct bmips_quirk bmips_quirk_list[] = {
+ 	{ "brcm,bcm3368",		&bcm6358_quirks			},
+ 	{ "brcm,bcm3384-viper",		&bcm3384_viper_quirks		},
+@@ -201,7 +271,7 @@ static const struct bmips_quirk bmips_qu
+ 	{ "brcm,bcm6368",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63168",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63268",		&bcm6368_quirks			},
+-	{ "brcm,bcm63381",		&bcm6368_quirks			},
++	{ "brcm,bcm63381",		&bcm63381_quirks		},
+ 	{ },
+ };
+ 

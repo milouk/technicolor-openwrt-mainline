@@ -1,0 +1,732 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] pci: add bcm63381-pcie support
+
+OpenWrt bmips PCI driver, like pcie-bcm6318/pcie-bcm6328 (patches
+600-603): it needs OpenWrt's BMIPS legacy PCI support, so it is not a
+mainline candidate in this form. Applies after OpenWrt bmips 601-603
+(Kconfig/Makefile context).
+
+The BCM63381 has one single-lane PCIe root complex, Broadcom's BCA "PCIe3
+core" (the IP pcie-brcmstb drives on BCM4908), on a big-endian UBUS
+where every register is native-endian. pcie-brcmstb does not fit the
+bmips target:
+
+  - it uses readl()/writel() and byte/halfword config MMIO, which byte
+    swap or hit the wrong lane under SWAP_IO_SPACE;
+  - it needs PCI_DRIVERS_GENERIC, while bmips runs PCI_DRIVERS_LEGACY
+    (pci-legacy.c treats bus->sysdata as a struct pci_controller);
+  - it writes STB-only registers: on BCA cores 0x9208/0x9210 (RGR1) are
+    the IPI L2 interrupt block, and the HARD_DEBUG IDDQ/CLKREQ bits are
+    owned by the PMB;
+  - it routes inbound DMA through RC BAR2, while the 63381 uses BAR1
+    plus the UBUS remap.
+
+So follow pcie-bcm6318.c instead: __raw accessors, dword-only config
+access, register_pci_controller() and bmips_pci_irq. The bring-up
+sequence is Broadcom's (arch/mips/pci/pci-bcm963xx.c, PCIE3_CORE /
+UBUS2_PCIE): PERST# low (MISC miscPCIECtrl bit 0, described as a
+brcm,bcm6345-reset controller), the SerDes MDIO workarounds, PERST# high,
+200 ms, then MISC_CTRL, CPU_INTR1 INTx unmask, outbound window 0
+(byte-invariant endian mode), inbound RC BAR1 + UBUS remap (BYTE_ALIGN),
+bridge class code and hidden RC BAR.
+
+The PCIE0 PMB power domain must be on before probe: describe it with
+power-domains, or rely on the bootloader leaving it on.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0): PERST# retrain, link
+up at 2.5 GT/s x1, BCM43217 Wi-Fi (14e4:a8db) enumerated at 0xa0000000
+and driven by b43.
+---
+--- a/drivers/pci/controller/Kconfig
++++ b/drivers/pci/controller/Kconfig
+@@ -194,6 +194,15 @@ config PCIE_BCM6328
+ 	depends on BMIPS_GENERIC || COMPILE_TEST
+ 	depends on OF
+ 
++config PCIE_BCM63381
++	bool "BCM63381 PCIe controller"
++	depends on BMIPS_GENERIC && PCI_DRIVERS_LEGACY
++	depends on OF
++	help
++	  Say Y here to enable the PCIe root complex of the Broadcom
++	  BCM63381 (big-endian BMIPS4350 DSL SoC), the BCA family's
++	  "PCIe3 core". It uses the BMIPS legacy PCI support.
++
+ config PCI_MVEBU
+ 	tristate "Marvell EBU PCIe controller"
+ 	depends on ARCH_MVEBU || ARCH_DOVE || COMPILE_TEST
+--- a/drivers/pci/controller/Makefile
++++ b/drivers/pci/controller/Makefile
+@@ -2,6 +2,7 @@
+ obj-$(CONFIG_PCI_BCM6348) += pci-bcm6348.o
+ obj-$(CONFIG_PCIE_BCM6318) += pcie-bcm6318.o
+ obj-$(CONFIG_PCIE_BCM6328) += pcie-bcm6328.o
++obj-$(CONFIG_PCIE_BCM63381) += pcie-bcm63381.o
+ obj-$(CONFIG_PCIE_CADENCE) += cadence/
+ obj-$(CONFIG_PCI_FTPCI100) += pci-ftpci100.o
+ obj-$(CONFIG_PCI_IXP4XX) += pci-ixp4xx.o
+--- /dev/null
++++ b/drivers/pci/controller/pcie-bcm63381.c
+@@ -0,0 +1,567 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * BCM63381 PCIe root complex driver
++ *
++ * The BCM63381 (dual-thread BMIPS4350, big-endian) has one PCIe Gen2 x1
++ * root complex. It is Broadcom's BCA "PCIe3 core", the same IP block that
++ * pcie-brcmstb drives on BCM4908: RC config space at +0x0, PRIV1 at
++ * +0x428, MDIO at +0x1100, MISC at +0x4000, EXT_CFG data/index at
++ * +0x8000/+0x9000, CPU_INTR1 at +0x9400. Here it sits on a big-endian
++ * UBUS, where every register in the block is native-endian.
++ *
++ * Like the other OpenWrt bmips PCI(e) drivers, this one uses __raw
++ * accessors (readl() byte-swaps under SWAP_IO_SPACE) and the MIPS legacy
++ * PCI layer (register_pci_controller() + bmips_pci_irq).
++ *
++ * The register sequence is Broadcom's (bcm963xx GPL kernel 4.16L/5.02L,
++ * arch/mips/pci/pci-bcm963xx.c, PCIE3_CORE + UBUS2_PCIE paths): PERST#
++ * low (MISC miscPCIECtrl bit 0, a separate reset controller), SerDes MDIO
++ * workarounds, PERST# high, 200 ms, then MISC_CTRL, CPU_INTR1 INTx
++ * unmask, outbound window 0, inbound RC BAR1 + UBUS remap, bridge class
++ * code and hidden RC BAR. The two endian fields are set the way
++ * SWAP_IO_SPACE needs them, as pcie-bcm6318.c does for the same fields:
++ * the outbound window is byte-invariant, and inbound BAR1 uses BYTE_ALIGN.
++ *
++ * Power: the block is in the PCIE0 PMB power domain (bus 0, device 2).
++ * Describe it with "power-domains" and the driver core powers it up before
++ * probe; the driver itself does not touch the PMB.
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/log2.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/pci.h>
++#include <linux/pci-ecam.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/sizes.h>
++#include <linux/types.h>
++
++#include "../pci.h"
++
++/* RC type-1 configuration header, memory mapped at the block base */
++#define PCIE_RC_CFG_ID				0x0000
++#define PCIE_RC_CFG_BUSES			0x0018	/* PCI_PRIMARY_BUS dword */
++#define PCIE_RC_CFG_LNKCTL_LNKSTA		0x00bc	/* PCIe cap @0xac + 0x10 */
++
++#define PCIE_RC_CFG_VENDOR_SPECIFIC_REG1	0x0188
++#define  SPECIFIC_REG1_ENDIAN_BAR1_MASK		0x3
++#define  SPECIFIC_REG1_ENDIAN_BYTE_ALIGN	0x2
++
++#define PCIE_RC_CFG_PRIV0_CONFIG2		0x0408
++#define  CONFIG2_BAR1_SIZE_MASK			0xf
++
++#define PCIE_RC_CFG_PRIV1_ID_VAL3		0x043c
++#define  ID_VAL3_CLASS_CODE_MASK		0xffffff
++
++#define PCIE_RC_DL_DL_STATUS			0x1048
++#define  DL_STATUS_PHYLINKUP			BIT(13)
++
++#define PCIE_RC_DL_MDIO_ADDR			0x1100
++#define PCIE_RC_DL_MDIO_WR_DATA			0x1104
++#define PCIE_RC_DL_MDIO_RD_DATA			0x1108
++#define  MDIO_CMD_READ				BIT(20)
++#define  MDIO_PORT(p)				(((p) & 0xf) << 16)
++#define  MDIO_REGAD(r)				((r) & 0x1f)
++#define  MDIO_DATA_DONE				BIT(31)
++#define  MDIO_DATA_MASK				0xffff
++#define  MDIO_BLOCK_SEL				0x1f
++
++#define PCIE_MISC_CTRL				0x4008
++#define  MISC_CTRL_BURST_ALIGN			BIT(19)
++#define  MISC_CTRL_CFG_READ_UR_MODE		BIT(13)
++#define  MISC_CTRL_PCIE_IN_WR_COMBINE		BIT(11)
++#define  MISC_CTRL_PCIE_RCB_MPS_MODE		BIT(10)
++#define  MISC_CTRL_PCIE_RCB_64B_MODE		BIT(7)
++
++#define PCIE_MISC_MEM_WIN0_LO			0x400c
++#define  MEM_WIN_LO_BASE_MASK			0xfff00000
++#define  MEM_WIN_LO_ENDIAN_MASK			0x3
++#define  MEM_WIN_LO_ENDIAN_NO_SWAP		0
++#define  MEM_WIN_LO_ENDIAN_HALF_WORD_SWAP	1
++#define  MEM_WIN_LO_ENDIAN_HALF_BYTE_SWAP	2
++#define PCIE_MISC_MEM_WIN0_HI			0x4010
++
++#define PCIE_MISC_RC_BAR1_CONFIG_LO		0x402c
++#define  RC_BAR_CONFIG_LO_MATCH_MASK		0xfff00000
++#define PCIE_MISC_RC_BAR1_CONFIG_HI		0x4030
++
++#define PCIE_MISC_PCIE_STATUS			0x4068
++#define PCIE_MISC_REVISION			0x406c
++
++#define PCIE_MISC_MEM_WIN0_BASE_LIMIT		0x4070
++#define  MEM_WIN_LIMIT_MASK			0xfff00000
++#define  MEM_WIN_BASE_SHIFT			4	/* base in MB, bits 15:4 */
++
++#define PCIE_MISC_UBUS_BAR1_CONFIG_REMAP	0x40ac
++#define  UBUS_BAR_REMAP_OFFSET_MASK		0xfff00000
++#define  UBUS_BAR_REMAP_ACCESS_EN		BIT(0)
++
++#define PCIE_EXT_CFG_DATA			0x8000
++#define PCIE_EXT_CFG_INDEX			0x9000
++
++#define PCIE_CPU_INTR1_STATUS			0x9400
++#define PCIE_CPU_INTR1_MASK_STATUS		0x9404
++#define PCIE_CPU_INTR1_MASK_SET			0x9408
++#define PCIE_CPU_INTR1_MASK_CLEAR		0x940c
++#define  CPU_INTR1_INTX_MASK			GENMASK(4, 1)	/* INTA..INTD */
++/* ERR_ATTN, INTR2 cascade, NMI, UBUS, IPI: none of them is handled here */
++#define  CPU_INTR1_OTHER_MASK			(BIT(0) | GENMASK(8, 5))
++
++/* UBUS reads of a slave whose PMB domain is off return this pattern */
++#define UBUS_DEAD				0xdeaddead
++
++struct bcm63381_pcie {
++	struct device *dev;
++	void __iomem *base;
++	struct reset_control *perst;
++	u32 dma_pci_addr;
++	u32 dma_cpu_addr;
++	u64 dma_size;
++};
++
++/* The legacy MIPS PCI API wants static controller/resource objects */
++static struct bcm63381_pcie bcm63381_pcie;
++
++/* arch/mips/pci/fixup-bmips.c (OpenWrt): returned by pcibios_map_irq() */
++extern int bmips_pci_irq;
++
++static inline u32 pcie_readl(struct bcm63381_pcie *pcie, u32 reg)
++{
++	return __raw_readl(pcie->base + reg);
++}
++
++static inline void pcie_writel(struct bcm63381_pcie *pcie, u32 val, u32 reg)
++{
++	__raw_writel(val, pcie->base + reg);
++}
++
++static inline void pcie_rmw(struct bcm63381_pcie *pcie, u32 reg, u32 clr,
++			    u32 set)
++{
++	pcie_writel(pcie, (pcie_readl(pcie, reg) & ~clr) | set, reg);
++}
++
++static bool bcm63381_pcie_link_up(struct bcm63381_pcie *pcie)
++{
++	return pcie_readl(pcie, PCIE_RC_DL_DL_STATUS) & DL_STATUS_PHYLINKUP;
++}
++
++/* Point the EXT_CFG window at bus/devfn; the caller must check link-up */
++static void bcm63381_pcie_select(struct bcm63381_pcie *pcie, u32 busnr,
++				 u32 devfn)
++{
++	pcie_writel(pcie, PCIE_ECAM_OFFSET(busnr, devfn, 0), PCIE_EXT_CFG_INDEX);
++	/* read back so the index has landed before the data access */
++	pcie_readl(pcie, PCIE_EXT_CFG_INDEX);
++}
++
++/*
++ * Config space is word-invariant on this bus: a native 32-bit load returns
++ * the PCI dword value (Broadcom's READCFG32()). Every access is therefore
++ * an aligned dword, and narrower fields are shifted in or out, as in
++ * pcie-bcm6318.c. Byte or halfword MMIO would hit the wrong lane.
++ */
++static void __iomem *bcm63381_pcie_map_cfg(struct pci_bus *bus,
++					   unsigned int devfn, int where)
++{
++	struct bcm63381_pcie *pcie = &bcm63381_pcie;
++	u32 reg = where & 0xffc;
++
++	/* The RC's own header sits at the start of the register block */
++	if (pci_is_root_bus(bus))
++		return devfn ? NULL : pcie->base + reg;
++
++	/* One x1 link: only slot 0 right below the root port exists */
++	if (!pci_is_root_bus(bus->parent) || PCI_SLOT(devfn) ||
++	    !bcm63381_pcie_link_up(pcie))
++		return NULL;
++
++	bcm63381_pcie_select(pcie, bus->number, devfn);
++
++	return pcie->base + PCIE_EXT_CFG_DATA + reg;
++}
++
++static int bcm63381_pcie_read(struct pci_bus *bus, unsigned int devfn,
++			      int where, int size, u32 *val)
++{
++	void __iomem *addr = bcm63381_pcie_map_cfg(bus, devfn, where);
++	u32 data;
++
++	if (!addr) {
++		PCI_SET_ERROR_RESPONSE(val);
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
++
++	data = __raw_readl(addr);
++	if (data == UBUS_DEAD) {
++		PCI_SET_ERROR_RESPONSE(val);
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
++
++	if (size == 4)
++		*val = data;
++	else
++		*val = (data >> (8 * (where & 3))) & (BIT(8 * size) - 1);
++
++	return PCIBIOS_SUCCESSFUL;
++}
++
++static int bcm63381_pcie_write(struct pci_bus *bus, unsigned int devfn,
++			       int where, int size, u32 val)
++{
++	void __iomem *addr = bcm63381_pcie_map_cfg(bus, devfn, where);
++	u32 data, mask, shift;
++
++	if (!addr)
++		return PCIBIOS_DEVICE_NOT_FOUND;
++
++	if (size == 4) {
++		__raw_writel(val, addr);
++		return PCIBIOS_SUCCESSFUL;
++	}
++
++	/* RMW of the whole dword, like pci_generic_config_write32() */
++	shift = 8 * (where & 3);
++	mask = (BIT(8 * size) - 1) << shift;
++	data = __raw_readl(addr);
++	data = (data & ~mask) | ((val << shift) & mask);
++	__raw_writel(data, addr);
++
++	return PCIBIOS_SUCCESSFUL;
++}
++
++static struct pci_ops bcm63381_pcie_ops = {
++	.read = bcm63381_pcie_read,
++	.write = bcm63381_pcie_write,
++};
++
++static struct resource bcm63381_pcie_io_resource;
++static struct resource bcm63381_pcie_mem_resource;
++
++static struct pci_controller bcm63381_pcie_controller = {
++	.pci_ops = &bcm63381_pcie_ops,
++	.io_resource = &bcm63381_pcie_io_resource,
++	.mem_resource = &bcm63381_pcie_mem_resource,
++};
++
++/* MDIO to the SerDes, PHY address 0, with Broadcom's 1 ms address delay */
++static int bcm63381_pcie_mdio_write(struct bcm63381_pcie *pcie, u8 regad,
++				    u16 val)
++{
++	int i;
++
++	pcie_writel(pcie, MDIO_PORT(0) | MDIO_REGAD(regad),
++		    PCIE_RC_DL_MDIO_ADDR);
++	usleep_range(1000, 1100);
++	pcie_writel(pcie, MDIO_DATA_DONE | val, PCIE_RC_DL_MDIO_WR_DATA);
++
++	for (i = 0; i < 20; i++) {
++		udelay(100);
++		if (!(pcie_readl(pcie, PCIE_RC_DL_MDIO_WR_DATA) & MDIO_DATA_DONE))
++			return 0;
++	}
++
++	return -ETIMEDOUT;
++}
++
++static int bcm63381_pcie_mdio_read(struct bcm63381_pcie *pcie, u8 regad,
++				   u16 *val)
++{
++	u32 data;
++	int i;
++
++	pcie_writel(pcie, MDIO_CMD_READ | MDIO_PORT(0) | MDIO_REGAD(regad),
++		    PCIE_RC_DL_MDIO_ADDR);
++	usleep_range(1000, 1100);
++
++	for (i = 0; i < 20; i++) {
++		data = pcie_readl(pcie, PCIE_RC_DL_MDIO_RD_DATA);
++		if (data & MDIO_DATA_DONE) {
++			*val = data & MDIO_DATA_MASK;
++			return 0;
++		}
++		udelay(100);
++	}
++
++	return -ETIMEDOUT;
++}
++
++/*
++ * SerDes workarounds that Broadcom applies on every PCIE3_CORE boot while
++ * PERST# is asserted (bcm63xx_pcie_phy_mode_config()). Most are marked
++ * "fixed in 63381B0 but ok to write anyway". They are replayed verbatim
++ * so the link trains on the same PHY settings as under the stock
++ * firmware. SSC stays off, which is the stock default.
++ */
++static const struct {
++	u8 reg;
++	u16 val;
++} bcm63381_serdes_war[] = {
++	{ MDIO_BLOCK_SEL, 0x3000 },	/* VCO calibration timers */
++	{ 0x0b, 0x0040 },
++	{ 0x0d, 0x0007 },
++	{ MDIO_BLOCK_SEL, 0x2200 },	/* reference clock output level */
++	{ 0x03, 0xaba4 },
++	{ MDIO_BLOCK_SEL, 0x4000 },	/* Tx pre-emphasis, Gen1 + Gen2 */
++	{ 0x00, 0x1d20 },
++	{ 0x01, 0x12cd },
++	{ 0x03, 0x0016 },
++	{ 0x04, 0x5920 },
++	{ 0x05, 0x13cd },
++	{ MDIO_BLOCK_SEL, 0x6000 },	/* Rx signal detect */
++	{ 0x05, 0x2c0d },
++	{ MDIO_BLOCK_SEL, 0x7300 },	/* Rx jitter tolerance, Gen1 + Gen2 */
++	{ 0x03, 0x0190 },
++	{ 0x09, 0x0194 },
++	{ MDIO_BLOCK_SEL, 0x6000 },	/* Gen2 Rx equaliser */
++	{ 0x07, 0xf0c8 },
++	{ MDIO_BLOCK_SEL, 0x2100 },	/* EP-mode PLL bandwidth, harmless in RC */
++	{ 0x00, 0x5174 },
++	{ 0x04, 0x6023 },
++};
++
++static void bcm63381_pcie_serdes_war(struct bcm63381_pcie *pcie)
++{
++	unsigned int i;
++	u16 blk = 0;
++	int ret;
++
++	/* Check that MDIO answers before writing anything else to the PHY */
++	ret = bcm63381_pcie_mdio_write(pcie, MDIO_BLOCK_SEL, 0x3000);
++	if (!ret)
++		ret = bcm63381_pcie_mdio_read(pcie, MDIO_BLOCK_SEL, &blk);
++	if (ret) {
++		dev_warn(pcie->dev, "SerDes MDIO timed out, skipping workarounds\n");
++		return;
++	}
++	dev_dbg(pcie->dev, "SerDes MDIO ok, block select reads 0x%04x\n", blk);
++
++	for (i = 0; i < ARRAY_SIZE(bcm63381_serdes_war); i++) {
++		ret = bcm63381_pcie_mdio_write(pcie, bcm63381_serdes_war[i].reg,
++					       bcm63381_serdes_war[i].val);
++		if (ret) {
++			dev_warn(pcie->dev, "SerDes write #%u timed out\n", i);
++			return;
++		}
++	}
++}
++
++static int bcm63381_pcie_retrain(struct bcm63381_pcie *pcie)
++{
++	int i;
++
++	reset_control_assert(pcie->perst);
++	usleep_range(10000, 20000);
++
++	bcm63381_pcie_serdes_war(pcie);
++	usleep_range(10000, 20000);
++
++	reset_control_deassert(pcie->perst);
++	usleep_range(10000, 20000);
++
++	/* Broadcom: "this is a critical delay" (200 ms); then poll 300 ms more */
++	msleep(200);
++	for (i = 0; i < 60 && !bcm63381_pcie_link_up(pcie); i++)
++		usleep_range(5000, 10000);
++
++	return bcm63381_pcie_link_up(pcie) ? 0 : -ETIMEDOUT;
++}
++
++/* RC_BARn_CONFIG_LO size encoding, same as pcie-brcmstb (64 KB..64 GB) */
++static u32 bcm63381_pcie_encode_ibar_size(u64 size)
++{
++	int log2_in = ilog2(size);
++
++	if (log2_in >= 16 && log2_in <= 36)
++		return log2_in - 15;
++
++	return 0;
++}
++
++static void bcm63381_pcie_setup(struct bcm63381_pcie *pcie)
++{
++	struct resource *mem = &bcm63381_pcie_mem_resource;
++	u32 start = lower_32_bits(mem->start);
++	u32 end = lower_32_bits(mem->end);
++
++	pcie_rmw(pcie, PCIE_MISC_CTRL, 0,
++		 MISC_CTRL_BURST_ALIGN | MISC_CTRL_CFG_READ_UR_MODE |
++		 MISC_CTRL_PCIE_IN_WR_COMBINE | MISC_CTRL_PCIE_RCB_MPS_MODE |
++		 MISC_CTRL_PCIE_RCB_64B_MODE);
++
++	/* Only INTA..INTD may reach the SoC interrupt line */
++	pcie_writel(pcie, CPU_INTR1_OTHER_MASK, PCIE_CPU_INTR1_MASK_SET);
++	pcie_writel(pcie, CPU_INTR1_INTX_MASK, PCIE_CPU_INTR1_MASK_CLEAR);
++
++	/*
++	 * Outbound window 0: CPU [start, end] -> PCI start, 1:1, in MB. The
++	 * half-byte swap mode makes the window byte-invariant, which is what
++	 * readl()/writel() under SWAP_IO_SPACE expect from device registers.
++	 */
++	pcie_writel(pcie, (end & MEM_WIN_LIMIT_MASK) |
++		    ((start >> 20) << MEM_WIN_BASE_SHIFT),
++		    PCIE_MISC_MEM_WIN0_BASE_LIMIT);
++	pcie_writel(pcie, (start & MEM_WIN_LO_BASE_MASK) |
++		    MEM_WIN_LO_ENDIAN_HALF_BYTE_SWAP,
++		    PCIE_MISC_MEM_WIN0_LO);
++	pcie_writel(pcie, 0, PCIE_MISC_MEM_WIN0_HI);
++
++	/* Inbound: RC BAR1 (PCI side) -> UBUS remap (DRAM side) */
++	pcie_writel(pcie, (pcie->dma_pci_addr & RC_BAR_CONFIG_LO_MATCH_MASK) |
++		    bcm63381_pcie_encode_ibar_size(pcie->dma_size),
++		    PCIE_MISC_RC_BAR1_CONFIG_LO);
++	pcie_writel(pcie, 0, PCIE_MISC_RC_BAR1_CONFIG_HI);
++	pcie_writel(pcie, (pcie->dma_cpu_addr & UBUS_BAR_REMAP_OFFSET_MASK) |
++		    UBUS_BAR_REMAP_ACCESS_EN, PCIE_MISC_UBUS_BAR1_CONFIG_REMAP);
++	pcie_rmw(pcie, PCIE_RC_CFG_VENDOR_SPECIFIC_REG1,
++		 SPECIFIC_REG1_ENDIAN_BAR1_MASK, SPECIFIC_REG1_ENDIAN_BYTE_ALIGN);
++
++	/* Present the RC as a PCI-PCI bridge and hide its own BAR */
++	pcie_rmw(pcie, PCIE_RC_CFG_PRIV1_ID_VAL3, ID_VAL3_CLASS_CODE_MASK,
++		 PCI_CLASS_BRIDGE_PCI << 8);
++	pcie_rmw(pcie, PCIE_RC_CFG_PRIV0_CONFIG2, CONFIG2_BAR1_SIZE_MASK, 0);
++
++	/*
++	 * The vendor firmware numbers the RC bus 1 and the endpoint bus 2.
++	 * Program the numbering the PCI core assigns anyway (MIPS reassigns
++	 * all buses): root bus 0, endpoint on bus 1.
++	 */
++	pcie_rmw(pcie, PCIE_RC_CFG_BUSES, 0x00ffffff, 0x00010100);
++}
++
++static int bcm63381_pcie_parse_dma_ranges(struct bcm63381_pcie *pcie,
++					  struct device_node *np)
++{
++	struct of_pci_range_parser parser;
++	struct of_pci_range range;
++
++	/* Broadcom: DDR_UBUS_ADDRESS_BASE 0 and RC_BAR_CONFIG_LO_SIZE_256MB */
++	pcie->dma_pci_addr = 0;
++	pcie->dma_cpu_addr = 0;
++	pcie->dma_size = SZ_256M;
++
++	if (of_pci_dma_range_parser_init(&parser, np))
++		return 0;
++
++	for_each_of_pci_range(&parser, &range) {
++		/*
++		 * There is one inbound window (RC BAR1). The legacy MIPS PCI
++		 * code does not pass dma-ranges on to devices, so the window
++		 * must map 1:1.
++		 */
++		if (range.pci_addr != range.cpu_addr ||
++		    range.size < SZ_1M || range.size > SZ_2G ||
++		    !is_power_of_2(range.size) ||
++		    (range.pci_addr & (range.size - 1))) {
++			dev_err(pcie->dev, "unsupported dma-ranges entry\n");
++			return -EINVAL;
++		}
++		pcie->dma_pci_addr = range.pci_addr;
++		pcie->dma_cpu_addr = range.cpu_addr;
++		pcie->dma_size = range.size;
++		break;
++	}
++
++	return 0;
++}
++
++static int bcm63381_pcie_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct bcm63381_pcie *pcie = &bcm63381_pcie;
++	struct resource *mem = &bcm63381_pcie_mem_resource;
++	u32 id, lnksta;
++	int irq, ret;
++	bool up;
++
++	pcie->dev = dev;
++
++	pcie->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(pcie->base))
++		return PTR_ERR(pcie->base);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	pcie->perst = devm_reset_control_get_optional_exclusive(dev, "perst");
++	if (IS_ERR(pcie->perst))
++		return dev_err_probe(dev, PTR_ERR(pcie->perst),
++				     "cannot get 'perst' reset\n");
++
++	ret = bcm63381_pcie_parse_dma_ranges(pcie, np);
++	if (ret)
++		return ret;
++
++	pci_load_of_ranges(&bcm63381_pcie_controller, np);
++	if (!(mem->flags & IORESOURCE_MEM) || !mem->start) {
++		dev_err(dev, "no memory window in 'ranges'\n");
++		return -EINVAL;
++	}
++
++	/* With PMB PCIE0 off, the block reads back 0xdeaddead */
++	id = pcie_readl(pcie, PCIE_RC_CFG_ID);
++	if ((id & 0xffff) != PCI_VENDOR_ID_BROADCOM) {
++		dev_err(dev, "RC does not respond (id 0x%08x), PMB PCIE0 off?\n",
++			id);
++		return -ENODEV;
++	}
++	dev_dbg(dev, "RC %04x:%04x\n", id & 0xffff, id >> 16);
++
++	/* config reads of absent functions: all-ones instead of a bus error */
++	pcie_rmw(pcie, PCIE_MISC_CTRL, 0, MISC_CTRL_CFG_READ_UR_MODE);
++
++	up = bcm63381_pcie_link_up(pcie);
++	if (!pcie->perst) {
++		if (!up) {
++			dev_err(dev, "link down and no 'perst' reset to train it\n");
++			return -ENODEV;
++		}
++		dev_dbg(dev, "no 'perst' reset, keeping the trained link\n");
++	} else {
++		ret = bcm63381_pcie_retrain(pcie);
++		if (ret) {
++			dev_info(dev, "link down\n");
++			return -ENODEV;
++		}
++	}
++
++	bcm63381_pcie_setup(pcie);
++
++	lnksta = pcie_readl(pcie, PCIE_RC_CFG_LNKCTL_LNKSTA) >> 16;
++	dev_info(dev, "link up, %s x%u\n",
++		 pci_speed_string(pcie_link_speed[lnksta & PCI_EXP_LNKSTA_CLS]),
++		 (lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
++
++	bmips_pci_irq = irq;
++	register_pci_controller(&bcm63381_pcie_controller);
++
++	return 0;
++}
++
++static const struct of_device_id bcm63381_pcie_of_match[] = {
++	{ .compatible = "brcm,bcm63381-pcie" },
++	{ /* sentinel */ }
++};
++
++static struct platform_driver bcm63381_pcie_driver = {
++	.probe = bcm63381_pcie_probe,
++	.driver = {
++		.name = "bcm63381-pcie",
++		.of_match_table = bcm63381_pcie_of_match,
++		/* a legacy PCI controller cannot be unregistered */
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(bcm63381_pcie_driver);
++
++MODULE_DESCRIPTION("BCM63381 PCIe root complex driver");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/Documentation/devicetree/bindings/pci/brcm,bcm63381-pcie.yaml
+@@ -0,0 +1,92 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/pci/brcm,bcm63381-pcie.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Broadcom BCM63381 PCIe root complex
++
++maintainers:
++  - Michalis Loukeris <loukerismichalis@gmail.com>
++
++description:
++  Single-lane PCIe root complex of the BCM63381 DSL SoC (the Broadcom BCA
++  "PCIe3 core", with native-endian registers on a big-endian bus). One
++  inbound window (dma-ranges) maps system memory for devices; PERST# comes
++  from a reset controller.
++
++allOf:
++  - $ref: /schemas/pci/pci-host-bridge.yaml#
++
++properties:
++  compatible:
++    const: brcm,bcm63381-pcie
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  resets:
++    maxItems: 1
++
++  reset-names:
++    const: perst
++
++  dma-ranges:
++    maxItems: 1
++
++  power-domains:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - ranges
++  - "#interrupt-cells"
++  - interrupt-map-mask
++  - interrupt-map
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    bus {
++        #address-cells = <1>;
++        #size-cells = <1>;
++
++        periph_intc: interrupt-controller@10000010 {
++            #address-cells = <0>;
++            compatible = "brcm,bcm63381-l1-intc";
++            reg = <0x10000010 0x10>, <0x10000020 0x10>;
++            interrupt-controller;
++            #interrupt-cells = <1>;
++            interrupts = <2>;
++        };
++
++        pcie_rst: reset-controller@10000200 {
++            compatible = "brcm,bcm6345-reset";
++            reg = <0x10000200 0x4>;
++            #reset-cells = <1>;
++        };
++
++        pcie@10020000 {
++            compatible = "brcm,bcm63381-pcie";
++            reg = <0x10020000 0xa000>;
++            #address-cells = <3>;
++            #size-cells = <2>;
++            device_type = "pci";
++            bus-range = <0x00 0x01>;
++            ranges = <0x02000000 0 0xa0000000 0xa0000000 0 0x20000000>;
++            dma-ranges = <0x02000000 0 0x00000000 0x00000000 0 0x10000000>;
++            interrupt-parent = <&periph_intc>;
++            interrupts = <28>;
++            #interrupt-cells = <1>;
++            interrupt-map-mask = <0 0 0 0>;
++            interrupt-map = <0 0 0 0 &periph_intc 28>;
++            resets = <&pcie_rst 0>;
++            reset-names = "perst";
++        };
++    };

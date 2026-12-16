@@ -1,0 +1,38 @@
+From: Michalis Loukeris <loukerismichalis@gmail.com>
+Subject: [PATCH] net: bcm6368-enetsw: stop the DMA engine before programming it in open
+
+OpenWrt bmips driver (target/linux/bmips/files/), not a mainline one.
+
+bcm6368_enetsw_open() programs the RX/TX descriptor rings and then
+enables the channels, assuming the iuDMA engine is idle. That only holds
+if something reset the block before: SoCs without a reset line in DT
+(BCM63381) inherit whatever the bootloader or a previous kernel (kexec)
+left running. With the channels still live against old rings, the RX DMA
+keeps writing to stale addresses while the new rings are set up and
+corrupts kernel memory under traffic (on a BCM63381 within a second
+under a flood, ~10-15 s with light traffic).
+
+Disable both channels and the global DMA engine at the top of open(),
+with the existing bcm6368_enetsw_disable_dma() helper. Where the block
+was reset, or after a normal stop(), this is a no-op.
+
+Tested on a Technicolor TG788vac v3 (BCM63381B0).
+---
+--- a/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
++++ b/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
+@@ -694,6 +694,15 @@ static int bcm6368_enetsw_open(struct ne
+ 	dmac_writel(priv, 0, DMAC_IRMASK_REG, priv->rx_chan);
+ 	dmac_writel(priv, 0, DMAC_IRMASK_REG, priv->tx_chan);
+ 
++	/*
++	 * Without a reset line the bootloader or a previous kernel (kexec)
++	 * may have left the channels running against old descriptor rings.
++	 * Stop them and the DMA engine before the rings are programmed.
++	 */
++	bcm6368_enetsw_disable_dma(priv, priv->tx_chan);
++	bcm6368_enetsw_disable_dma(priv, priv->rx_chan);
++	dma_writel(priv, 0, DMA_CFG_REG);
++
+ 	ret = request_irq(priv->irq_rx, bcm6368_enetsw_isr_dma,
+ 			  0, ndev->name, ndev);
+ 	if (ret)
