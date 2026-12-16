@@ -1,0 +1,88 @@
+From: milouk <loukerismichalis@gmail.com>
+Subject: [PATCH] net: dsa: b53: mmap: tag frames towards the BCM63268 iuDMA IMP
+
+Port of the TG788vac v3 patch 211 (proven there: IUDMA_CTRL 0x1380 ->
+0x380, receive works) to the BCM63168/BCM63268 internal switch.
+
+The integrated switch of the BCM63268 family has the same IUDMA_CTRL
+register as the BCM63381 (page 0, 0xa8, "iudma_ctrl" in Broadcom's GPL
+63268_map_part.h), whose TX_MII_TAG_DIS bit (bit 12) stops the switch
+from inserting the Broadcom tag on frames towards the iuDMA IMP. The
+BCM63381 vendor firmware leaves it set, and after a kexec every frame
+the switch delivers to the CPU is untagged, so tag_brcm_legacy drops it:
+transmit works, receive does not. The TG789vac v2 runs the same Broadcom
+SDK generation and is also started by kexec from it.
+
+On the BCM63168 the enetsw probe also pulses the ENETSW soft reset (DT
+resets), which probably already returns the register to its default, so
+this is the cheap second line of defence the BCM63381 needed as the
+only one. On a cold boot the bit is clear and this is a no-op.
+
+Clear the bit when Broadcom tags are in use (set it otherwise), next to
+the rest of the IMP tag setup. Only the memory-mapped switch has the
+register; the BCM53125 behind it (b53_mdio) is not affected.
+
+diff -ruN a/drivers/net/dsa/b53/b53_common.c b/drivers/net/dsa/b53/b53_common.c
+--- a/drivers/net/dsa/b53/b53_common.c	2026-11-23 00:00:00
++++ b/drivers/net/dsa/b53/b53_common.c	2026-11-23 00:00:00
+@@ -777,6 +777,21 @@
+ 		hdr_ctl |= GC_FRM_MGMT_PORT_M;
+ 	b53_write8(dev, B53_MGMT_PAGE, B53_GLOBAL_CONFIG, hdr_ctl);
+
++	/* The vendor firmware may leave TX_MII_TAG_DIS set, so frames towards
++	 * the iuDMA IMP interface arrive without the Broadcom tag and DSA
++	 * cannot assign them to a user port: transmit works, receive does not.
++	 */
++	if (dev->iudma_ctrl) {
++		u32 iudma;
++
++		b53_read32(dev, B53_CTRL_PAGE, B53_IUDMA_CTRL, &iudma);
++		if (tag_en)
++			iudma &= ~IUDMA_CTRL_TX_MII_TAG_DIS;
++		else
++			iudma |= IUDMA_CTRL_TX_MII_TAG_DIS;
++		b53_write32(dev, B53_CTRL_PAGE, B53_IUDMA_CTRL, iudma);
++	}
++
+ 	/* B53_BRCM_HDR not present on devices with legacy tags */
+ 	if (dev->tag_protocol == DSA_TAG_PROTO_BRCM_LEGACY ||
+ 	    dev->tag_protocol == DSA_TAG_PROTO_BRCM_LEGACY_FCS)
+diff -ruN a/drivers/net/dsa/b53/b53_mmap.c b/drivers/net/dsa/b53/b53_mmap.c
+--- a/drivers/net/dsa/b53/b53_mmap.c	2026-11-23 00:00:00
++++ b/drivers/net/dsa/b53/b53_mmap.c	2026-11-23 00:00:00
+@@ -444,6 +444,7 @@
+ 		return -ENOMEM;
+
+ 	dev->pdata = pdata;
++	dev->iudma_ctrl = of_device_is_compatible(np, "brcm,bcm63268-switch");
+
+ 	platform_set_drvdata(pdev, dev);
+
+diff -ruN a/drivers/net/dsa/b53/b53_priv.h b/drivers/net/dsa/b53/b53_priv.h
+--- a/drivers/net/dsa/b53/b53_priv.h	2026-11-23 00:00:00
++++ b/drivers/net/dsa/b53/b53_priv.h	2026-11-23 00:00:00
+@@ -152,6 +152,8 @@
+ 	u8 num_arl_bins;
+ 	u16 num_arl_buckets;
+ 	enum dsa_tag_protocol tag_protocol;
++	/* IMP port is an integrated iuDMA interface with B53_IUDMA_CTRL */
++	bool iudma_ctrl;
+
+ 	/* used ports mask */
+ 	u16 enabled_ports;
+diff -ruN a/drivers/net/dsa/b53/b53_regs.h b/drivers/net/dsa/b53/b53_regs.h
+--- a/drivers/net/dsa/b53/b53_regs.h	2026-11-23 00:00:00
++++ b/drivers/net/dsa/b53/b53_regs.h	2026-11-23 00:00:00
+@@ -169,6 +169,12 @@
+ #define   FAST_AGE_MC			BIT(5)
+ #define   FAST_AGE_DONE			BIT(7)
+
++/* IUDMA Control register (32 bit, BCM63268/BCM63381-class switches with
++ * an integrated iuDMA IMP interface)
++ */
++#define B53_IUDMA_CTRL			0xa8
++#define   IUDMA_CTRL_TX_MII_TAG_DIS	BIT(12)
++
+ /* Fast Aging Port Control register (8 bit) */
+ #define B53_FAST_AGE_PORT_CTRL		0x89
+

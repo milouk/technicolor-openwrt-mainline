@@ -1,0 +1,66 @@
+From: milouk <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: bmips: release a kexec-parked CPU1 on BCM6368-class SoCs
+
+The TG789vac v2 (BCM63168) is booted by kexec from the vendor kernel,
+whose kexec_tch module parks CPU1 in a small polling stub at a page the
+new kernel reserves (DT /chosen "brcm,tp1-park"). bcm63xx_fixup_cpu1()
+expects CPU1 in the bootloader's loop at 0xa0000200; release the parked
+CPU1 to the same place by writing "GO!!" into the stub's release word.
+CPU1 then waits in bmips_smp_movevec like after a cold boot, both with
+and without "nosmp", so the park page (inside the xDSL PHY page here) can
+be reused safely. The same handshake brings both threads up on the
+BCM63381 (TG788vac v3).
+
+---
+diff -ruN a/arch/mips/bmips/setup.c b/arch/mips/bmips/setup.c
+--- a/arch/mips/bmips/setup.c	2026-11-21 09:26:03
++++ b/arch/mips/bmips/setup.c	2026-11-21 09:26:03
+@@ -186,9 +186,48 @@
+ 				  !!bmips_cbr_addr;
+ }
+ 
++/*
++ * Started by kexec from the vendor kernel: its kexec_tch module
++ * (tp1_release=1) leaves CPU1 polling a release word in a page that the DT
++ * names in /chosen "brcm,tp1-park" (inside a no-map region of the new
++ * kernel). The page starts with "PARK" once CPU1 is there. "GO!!" at +8
++ * makes CPU1 jump to 0xa0000200 like the bootloader's CPU1 loop does.
++ */
++#define BMIPS_TP1_PARKED	0x5041524b	/* "PARK" */
++#define BMIPS_TP1_GO		0x474f2121	/* "GO!!" */
++
++static void __iomem * __init bmips_tp1_park(void)
++{
++	const __be32 *prop;
++	void __iomem *park;
++	int chosen, len;
++
++	chosen = of_get_flat_dt_subnode_by_name(of_get_flat_dt_root(), "chosen");
++	if (chosen < 0)
++		return NULL;
++	prop = of_get_flat_dt_prop(chosen, "brcm,tp1-park", &len);
++	if (!prop || len < 4)
++		return NULL;
++
++	park = (void __iomem *)CKSEG1ADDR(be32_to_cpup(prop));
++	return __raw_readl(park) == BMIPS_TP1_PARKED ? park : NULL;
++}
++
+ static void bcm6368_quirks(void)
+ {
++	void __iomem *park = bmips_tp1_park();
++
+ 	bcm63xx_fixup_cpu1();
++	/*
++	 * A kexec-parked CPU1 is released to the same place as a CPU1 in the
++	 * bootloader loop, with or without "nosmp": it then waits in
++	 * bmips_smp_movevec (kernel-owned memory) instead of the park page,
++	 * which a driver may reuse later (the xDSL PHY page on the 63168).
++	 */
++	if (park) {
++		__sync();
++		__raw_writel(BMIPS_TP1_GO, park + 8);
++	}
+ }
+ 
+ static const struct bmips_quirk bmips_quirk_list[] = {

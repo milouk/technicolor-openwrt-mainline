@@ -1,0 +1,32 @@
+From: milouk <loukerismichalis@gmail.com>
+Subject: [PATCH] net: bcm6368-enetsw: larger rings and the default NAPI weight
+
+With 64 RX / 32 TX descriptors and a NAPI weight of 16 the BCM63381 spends
+much of its time in per-packet interrupt and queue stop/wake overhead. The
+descriptors live in DRAM and the iuDMA flow-control thresholds are derived
+from the ring size, so use 256 descriptors each way and the default NAPI
+weight (64).
+
+diff -ruN a/drivers/net/ethernet/broadcom/bcm6368-enetsw.c b/drivers/net/ethernet/broadcom/bcm6368-enetsw.c
+--- a/drivers/net/ethernet/broadcom/bcm6368-enetsw.c	2026-11-20 22:49:46
++++ b/drivers/net/ethernet/broadcom/bcm6368-enetsw.c	2026-11-20 22:49:46
+@@ -39,8 +39,8 @@
+ 					 SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+ 
+ /* default number of descriptor */
+-#define ENETSW_DEF_RX_DESC		64
+-#define ENETSW_DEF_TX_DESC		32
++#define ENETSW_DEF_RX_DESC		256
++#define ENETSW_DEF_TX_DESC		256
+ #define ENETSW_DEF_CPY_BREAK		128
+ 
+ /* maximum burst len for dma (4 bytes unit) */
+@@ -1103,7 +1103,7 @@
+ 	ndev->min_mtu = ETH_ZLEN;
+ 	ndev->mtu = ETH_DATA_LEN;
+ 	ndev->max_mtu = ENETSW_MAX_MTU;
+-	netif_napi_add_weight(ndev, &priv->napi, bcm6368_enetsw_poll, 16);
++	netif_napi_add(ndev, &priv->napi, bcm6368_enetsw_poll);
+ 
+ 	ret = devm_register_netdev(dev, ndev);
+ 	if (ret) {

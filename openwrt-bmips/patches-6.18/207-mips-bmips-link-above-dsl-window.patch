@@ -1,0 +1,20 @@
+From: milouk <loukerismichalis@gmail.com>
+Subject: [PATCH] mips: bmips: link the kernel above the DSL PHY page
+
+The TG789vac v2 / TG788vac v3 are started by kexec from the vendor kernel,
+whose VDSL PHY may still be running and writing to its SDRAM window at
+0x010ce000-0x011fffff (the open xDSL driver reserves and zeroes the whole
+2 MiB page 0x01000000-0x011fffff).
+Linked at 0x80010000, the kernel (with its initramfs) has to end below that
+window, which a full OpenWrt image no longer does. Link it right above the
+window instead; the memory below stays usable (minus the reserved ranges).
+
+diff -ruN a/arch/mips/bmips/Platform b/arch/mips/bmips/Platform
+--- a/arch/mips/bmips/Platform	2026-11-20 22:56:52
++++ b/arch/mips/bmips/Platform	2026-11-20 22:56:52
+@@ -3,4 +3,4 @@
+ #
+ cflags-$(CONFIG_BMIPS_GENERIC)		+=				\
+ 		-I$(srctree)/arch/mips/include/asm/mach-bmips/
+-load-$(CONFIG_BMIPS_GENERIC)		:= 0xffffffff80010000
++load-$(CONFIG_BMIPS_GENERIC)		:= 0xffffffff81200000

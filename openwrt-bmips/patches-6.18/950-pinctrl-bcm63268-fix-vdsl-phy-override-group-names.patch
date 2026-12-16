@@ -1,0 +1,47 @@
+From: milouk <loukerismichalis@gmail.com>
+Subject: [PATCH] pinctrl: bcm63268: fix vdsl_phy_override group names
+
+The DT binding (brcm,bcm63268-pinctrl.yaml) and bcm63268.dtsi name the
+VDSL PHY override groups "vdsl_phy_override_N_grp", and the functions
+already list those names, but the driver registered the pin groups as
+"vdsl_phyN_grp". Any pinctrl state using these functions therefore fails
+to resolve its group. Rename the groups to match the binding.
+
+Found on BCM63168 (Technicolor TG789vac v2): stock firmware leaves GPIO
+10/11 in VDSL PHY mode (BASEMODE bit 6); the DSL node requests
+vdsl_phy_override_0 to preserve that.
+
+Signed-off-by: milouk <loukerismichalis@gmail.com>
+---
+--- a/drivers/pinctrl/bcm/pinctrl-bcm63268.c	2026-11-15 13:37:55
++++ b/drivers/pinctrl/bcm/pinctrl-bcm63268.c	2026-11-15 13:38:20
+@@ -174,10 +174,10 @@
+ };
+ 
+ static unsigned dectpd_grp_pins[] = { 8, 9 };
+-static unsigned vdsl_phy0_grp_pins[] = { 10, 11 };
+-static unsigned vdsl_phy1_grp_pins[] = { 12, 13 };
+-static unsigned vdsl_phy2_grp_pins[] = { 24, 25 };
+-static unsigned vdsl_phy3_grp_pins[] = { 26, 27 };
++static unsigned vdsl_phy_override_0_grp_pins[] = { 10, 11 };
++static unsigned vdsl_phy_override_1_grp_pins[] = { 12, 13 };
++static unsigned vdsl_phy_override_2_grp_pins[] = { 24, 25 };
++static unsigned vdsl_phy_override_3_grp_pins[] = { 26, 27 };
+ 
+ static struct pingroup bcm63268_groups[] = {
+ 	BCM_PIN_GROUP(gpio0),
+@@ -236,10 +236,10 @@
+ 	/* multi pin groups */
+ 	BCM_PIN_GROUP(nand_grp),
+ 	BCM_PIN_GROUP(dectpd_grp),
+-	BCM_PIN_GROUP(vdsl_phy0_grp),
+-	BCM_PIN_GROUP(vdsl_phy1_grp),
+-	BCM_PIN_GROUP(vdsl_phy2_grp),
+-	BCM_PIN_GROUP(vdsl_phy3_grp),
++	BCM_PIN_GROUP(vdsl_phy_override_0_grp),
++	BCM_PIN_GROUP(vdsl_phy_override_1_grp),
++	BCM_PIN_GROUP(vdsl_phy_override_2_grp),
++	BCM_PIN_GROUP(vdsl_phy_override_3_grp),
+ };
+ 
+ static const char * const led_groups[] = {
