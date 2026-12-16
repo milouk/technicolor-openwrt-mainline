@@ -1,0 +1,80 @@
+#!/bin/sh /etc/rc.common
+# TG788 (stock Technicolor firmware): kexec into mainline OpenWrt on every
+# power-on, with a crash guard. Installed by tools/autokexec/install-tg788.sh
+# into the stock overlay; delete /etc/init.d/mainline + /root/mainline to undo.
+#
+# /root/mainline/
+#   openwrt.elf   mainline OpenWrt initramfs (RELEASE build)
+#   kexec_tch.ko  kexec module (tp1_release + marker_phys)
+#   rdmem         read-only physical-memory reader
+#   DISABLE       if present: stay on stock (touch it over SSH to stop kexec)
+#   fails         consecutive failed mainline boots (kept by this script)
+#
+# Health word at 0x07ff4ff0 (reserved black-box page, survives warm resets):
+#   KXAT  kexec_tch, right before the jump      -> last run never reached userspace
+#   BOOT  mainline userspace started            -> last run died within 5 minutes
+#   OKAY  mainline after 5 minutes of uptime    -> healthy, counter reset
+#   else  cold boot (power cut)                 -> counter unchanged
+START=99
+D=/root/mainline
+MARKER=7ff4ff0
+MAXFAIL=3
+DELAY=15
+
+run_guarded() {
+	fails=$(cat $D/fails 2>/dev/null)
+	fails=${fails:-0}
+	old=$fails
+	word=$($D/rdmem $MARKER 1 | awk '{print $2}')
+	case "$word" in
+	4b584154|424f4f54) fails=$((fails + 1)) ;;
+	4f4b4159) fails=0 ;;
+	esac
+	# flash write only when the count changes (not on every boot)
+	[ "$fails" = "$old" ] || echo $fails > $D/fails
+	logger -t mainline "health word $word, consecutive failures $fails"
+	if [ "$fails" -ge $MAXFAIL ]; then
+		logger -t mainline "$fails failed mainline boots in a row: staying on stock (rm $D/fails to retry)"
+		return 0
+	fi
+	# Boot timeline on this box (stock dmesg, 2026-11-21):
+	#   ~150 s  Ethernet switch / LAN link up
+	#   ~418 s  endpoint kernel module init (instant)
+	#   ~486 s  voice DSP bring-up
+	# FASTER-BOOT ATTEMPT (2026-11-21): firing at FIRE_AT=180 and =300 both
+	# FAILED -- mainline reached userspace (health BOOT) but never got a
+	# working LAN and reset within 5 min. So an early kexec is NOT safe just
+	# because the switch link is up: mainline's enetsw takeover needs stock's
+	# init to have progressed near ~420 s (cause unknown; needs the serial
+	# console to debug, not more blind reboots). Until then, fire in the
+	# proven-safe gap: after the endpoint module init (~418 s), before the
+	# voice DSP (~486 s). FIRE_AT is kept as an override for the serial-console
+	# session but defaults to the known-good point.
+	FIRE_AT=${FIRE_AT:-440}
+	[ "$FIRE_AT" -gt 470 ] && FIRE_AT=470
+	while [ "$(cut -d. -f1 /proc/uptime)" -lt "$FIRE_AT" ]; do
+		[ -e $D/DISABLE ] && { logger -t mainline "cancelled (pre-fire)"; return 0; }
+		# once EndpointInit is logged the voice stack is nearly up: go now
+		dmesg | grep -q "EndpointInit completed" && break
+		sleep 5
+	done
+	logger -t mainline "stock settled (uptime $(cut -d. -f1 /proc/uptime) s); kexec into mainline in ${DELAY}s (touch $D/DISABLE to cancel)"
+	sleep $DELAY
+	[ -e $D/DISABLE ] && { logger -t mainline "cancelled"; return 0; }
+	for w in wl0 wl1; do ifconfig $w down 2>/dev/null; done
+	lsmod | grep -q kexec_tch && rmmod kexec_tch
+	insmod $D/kexec_tch.ko image=$D/openwrt.elf chip=0x63381 debug_wdt=240 \
+		shutdown_devices=1 tp1_release=1 marker_phys=0x07ff4ff0 || return 0
+	sleep 5
+	sync
+	taskset 0x1 sh -c 'echo KEXEC-NOW > /sys/module/kexec_tch/parameters/trigger'
+}
+
+start() {
+	[ -e $D/DISABLE ] && { logger -t mainline "DISABLE present, staying on stock"; return 0; }
+	[ -s $D/openwrt.elf ] && [ -s $D/kexec_tch.ko ] && [ -x $D/rdmem ] || {
+		logger -t mainline "files missing in $D, staying on stock"
+		return 0
+	}
+	( run_guarded ) </dev/null >/dev/null 2>&1 &
+}
