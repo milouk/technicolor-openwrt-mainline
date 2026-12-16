@@ -1,4 +1,4 @@
-# achilles-modem — complete technical reference
+# Technicolor OpenWrt mainline — complete technical reference
 
 Mainline OpenWrt (Linux 6.18) on two secure-boot-locked Technicolor DSL
 gateways, run from RAM by `kexec` from the stock kernel (nothing is flashed):

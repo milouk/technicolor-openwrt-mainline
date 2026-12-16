@@ -1,4 +1,4 @@
-# achilles-modem
+# Technicolor OpenWrt mainline
 
 Mainline Linux (6.18) and OpenWrt on two secure-boot-locked Technicolor DSL
 gateways, booted from RAM with `kexec` out of the stock firmware. Nothing is
