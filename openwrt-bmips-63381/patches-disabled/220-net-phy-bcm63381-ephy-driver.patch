@@ -1,0 +1,96 @@
+From: OpenWrt TG788vac v3 bring-up
+Subject: [PATCH] net: phy: add BCM63381 integrated EPHY driver (AFE bring-up)
+
+Runs the vendor EPHY AFE tuning + duplex workaround on the four integrated
+63381 EPHYs (MDIO addr 1-4) so they stop flooding the switch IMP port.
+
+--- a/drivers/net/phy/Makefile
++++ b/drivers/net/phy/Makefile
+@@ -58,4 +58,5 @@
+ obj-$(CONFIG_BCM87XX_PHY)	+= bcm87xx.o
+ obj-$(CONFIG_BCM_CYGNUS_PHY)	+= bcm-cygnus.o
+ obj-$(CONFIG_BCM_NET_PHYLIB)	+= bcm-phy-lib.o
++obj-y				+= bcm63381-ephy.o
+ obj-$(CONFIG_BCM_NET_PHYPTP)	+= bcm-phy-ptp.o
+--- /dev/null
++++ b/drivers/net/phy/bcm63381-ephy.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * BCM63381 integrated fast-ethernet PHY (EPHY) driver.
++ *
++ * The 63381 robo-switch drives four internal 10/100 EPHYs at MDIO addresses
++ * 1-4. Mainline b53_mmap has no 63381 entry, so nothing runs the EPHY AFE
++ * bring-up; left untuned the EPHYs emit continuous carrier errors that the
++ * switch floods to the IMP/CPU port and livelock the SoC a few seconds after
++ * link-up. Apply the vendor AFE sequence (Broadcom 963381 ethsw
++ * ephy_adjust_afe, BCM63381B0 revision path) plus the vendor "never set
++ * DUPLEX and AUTONEG together" workaround.
++ */
++#include <linux/module.h>
++#include <linux/mii.h>
++#include <linux/phy.h>
++
++#define MII_BCM_BANK	0x1f	/* BRCM shadow/bank select */
++#define BANK_ENTER	0x000f
++#define BANK_EXIT	0x000b
++
++static void ephy_wr_bank2(struct phy_device *phydev, u16 reg, u16 val)
++{
++	phy_write(phydev, MII_BCM_BANK, BANK_ENTER);
++	phy_write(phydev, reg, val);
++	phy_write(phydev, MII_BCM_BANK, BANK_EXIT);
++}
++
++static void ephy_wr_bank3(struct phy_device *phydev, u16 reg, u16 val)
++{
++	phy_write(phydev, MII_BCM_BANK, BANK_ENTER);
++	phy_write(phydev, 0x0e, reg);
++	phy_write(phydev, 0x0f, val);
++	phy_write(phydev, MII_BCM_BANK, BANK_EXIT);
++}
++
++static int bcm63381_ephy_config_init(struct phy_device *phydev)
++{
++	/* ephy_adjust_afe(), BCM63381B0 (non A0/A1) path */
++	ephy_wr_bank2(phydev, 0x1a, 0x3be0);
++	ephy_wr_bank3(phydev, 0x23, 0x0006);
++	ephy_wr_bank3(phydev, 0x23, 0x0000);
++	ephy_wr_bank3(phydev, 0xc2, 0xd003);
++	ephy_wr_bank3(phydev, 0xc4, 0x0431);
++	ephy_wr_bank3(phydev, 0xc7, 0xa020);
++	ephy_wr_bank3(phydev, 0xc8, 0x00b3);
++	return 0;
++}
++
++static int bcm63381_ephy_config_aneg(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = genphy_config_aneg(phydev);
++	if (ret < 0)
++		return ret;
++	/* vendor: duplex+autoneg together makes the EPHY IRQ fire constantly */
++	phy_clear_bits(phydev, MII_BMCR, BMCR_FULLDPLX);
++	return 0;
++}
++
++static int bcm63381_ephy_match(struct phy_device *phydev,
++			       const struct phy_driver *phydrv)
++{
++	return phydev->mdio.addr >= 1 && phydev->mdio.addr <= 4;
++}
++
++static struct phy_driver bcm63381_ephy_driver[] = { {
++	.name		= "BCM63381 internal EPHY",
++	.match_phy_device = bcm63381_ephy_match,
++	.features	= PHY_BASIC_FEATURES,
++	.config_init	= bcm63381_ephy_config_init,
++	.config_aneg	= bcm63381_ephy_config_aneg,
++	.read_status	= genphy_read_status,
++} };
++
++module_phy_driver(bcm63381_ephy_driver);
++
++MODULE_DESCRIPTION("BCM63381 internal EPHY driver");
++MODULE_LICENSE("GPL");

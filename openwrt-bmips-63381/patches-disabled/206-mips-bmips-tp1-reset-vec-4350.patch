@@ -1,0 +1,115 @@
+From: OpenWrt TG788vac v3 bring-up
+Subject: [PATCH] MIPS: BMIPS: cold-boot CPU1 on BMIPS4350 through a trampoline
+
+Upstream starts CPU1 on BMIPS4350 only through the warm path: the
+bcm63xx_fixup_cpu1() quirk has CPU1, still waiting in the bootloader's
+loop, run bmips_smp_movevec, and bmips_set_reset_vec() never programs
+RELO_VECTOR_CONTROL_1 on this core. After a kexec CPU1 is halted instead,
+so it can only be started cold: program its reset vector, then pulse its
+reset.
+
+The vector cannot simply point at bmips_reset_nmi_vec: the relocation
+base is 1 MiB aligned (bits 31:20, plus 0x80000 as bmips_smp_movevec
+writes it) and base 0 holds the TLB refill handler, because BMIPS4350
+cannot move its normal vectors. So allocate a 1 MiB aligned page at boot
+and put a small trampoline there that jumps to bmips_reset_nmi_vec
+through KSEG1 (as bmips_smp_movevec does) after storing "TP1!" at +0x100.
+This is only done when CPU1 is not already in bmips_booted_mask, so boards
+that use the warm path are unchanged.
+
+diff -ruN a2/arch/mips/kernel/smp-bmips.c b3/arch/mips/kernel/smp-bmips.c
+--- a/arch/mips/kernel/smp-bmips.c	2026-11-20 21:44:39
++++ b/arch/mips/kernel/smp-bmips.c	2026-11-20 22:04:39
+@@ -27,6 +27,8 @@
+ #include <linux/kernel.h>
+ #include <linux/kexec.h>
+ #include <linux/irq.h>
++#include <linux/memblock.h>
++#include <linux/sizes.h>
+ 
+ #include <asm/time.h>
+ #include <asm/processor.h>
+@@ -52,6 +54,9 @@
+ 
+ static void bmips_set_reset_vec(int cpu, u32 val);
+ 
++/* BMIPS4350 CPU1 cold-boot vector (RELO_VECTOR_CONTROL_1 value), 0 if unused */
++static u32 bmips4350_cpu1_relo;
++
+ #ifdef CONFIG_SMP
+ 
+ #include <asm/smp.h>
+@@ -74,6 +79,46 @@
+ #define ACTION_SET_IPI(cpu, ipi)	(0x3000 | CPUNUM(cpu, 9) | ((ipi) << 8))
+ #define ACTION_BOOT_THREAD(cpu)		(0x08 | CPUNUM(cpu, 0))
+ 
++/*
++ * BMIPS4350 cold boot of CPU1, e.g. after a kexec that left CPU1 halted, so the
++ * bcm63xx_fixup_cpu1() warm path cannot be used. CPU1's reset vector can only
++ * be relocated to a 1 MiB aligned base, and base 0 holds the TLB refill handler
++ * (BMIPS4350 cannot move its normal vectors), so give CPU1 its own base with a
++ * trampoline into bmips_reset_nmi_vec. The trampoline also stores "TP1!" at
++ * +0x100, so a CPU1 that does not come online can be told apart from one that
++ * never left reset.
++ */
++static void __init bmips4350_cpu1_trampoline(void)
++{
++	u32 tgt = CKSEG1ADDR((unsigned long)&bmips_reset_nmi_vec);
++	phys_addr_t pa;
++	u32 *p, mark;
++
++	pa = memblock_phys_alloc(PAGE_SIZE, SZ_1M);
++	if (!pa) {
++		pr_warn("SMP: no memory for the CPU1 trampoline\n");
++		return;
++	}
++
++	p = (u32 *)CKSEG1ADDR(pa);
++	mark = CKSEG1ADDR(pa) + 0x100;
++	p[0x100 / 4] = 0;
++	p[0] = 0x3c1b0000 | (mark >> 16);	/* lui	k1, %hi(mark)		*/
++	p[1] = 0x377b0000 | (mark & 0xffff);	/* ori	k1, k1, %lo(mark)	*/
++	p[2] = 0x3c1a5450;			/* lui	k0, 0x5450 ("TP")	*/
++	p[3] = 0x375a3121;			/* ori	k0, k0, 0x3121 ("1!")	*/
++	p[4] = 0xaf7a0000;			/* sw	k0, 0(k1)		*/
++	p[5] = 0x3c1a0000 | (tgt >> 16);	/* lui	k0, %hi(tgt)		*/
++	p[6] = 0x375a0000 | (tgt & 0xffff);	/* ori	k0, k0, %lo(tgt)	*/
++	p[7] = 0x03400008;			/* jr	k0			*/
++	p[8] = 0x00000000;			/* nop				*/
++	__sync();
++
++	/* same format bmips_smp_movevec writes: base[31:20] | 0x80000 */
++	bmips4350_cpu1_relo = CKSEG1ADDR(pa) | 0x80000;
++	pr_info("SMP: CPU1 cold-boot trampoline at %pa\n", &pa);
++}
++
+ static void __init bmips_smp_setup(void)
+ {
+ 	int i, cpu = 1, boot_cpu = 0;
+@@ -137,6 +182,10 @@
+ 	if (!board_ebase_setup)
+ 		board_ebase_setup = &bmips_ebase_setup;
+ 
++	if (max_cpus > 1 && current_cpu_type() == CPU_BMIPS4350 &&
++	    !cpumask_test_cpu(1, &bmips_booted_mask))
++		bmips4350_cpu1_trampoline();
++
+ 	if (max_cpus > 1) {
+ 		__cpu_number_map[boot_cpu] = 0;
+ 		__cpu_logical_map[0] = boot_cpu;
+@@ -527,8 +576,14 @@
+ 		if (cpu == 0)
+ 			__raw_writel(val, cbr + BMIPS_RELO_VECTOR_CONTROL_0);
+ 		else {
+-			if (current_cpu_type() != CPU_BMIPS4380)
++			/* BMIPS4350: only for a cold boot through the trampoline */
++			if (current_cpu_type() == CPU_BMIPS4350) {
++				if (!bmips4350_cpu1_relo)
++					return;
++				val = bmips4350_cpu1_relo;
++			} else if (current_cpu_type() != CPU_BMIPS4380) {
+ 				return;
++			}
+ 			__raw_writel(val, cbr + BMIPS_RELO_VECTOR_CONTROL_1);
+ 		}
+ 	}

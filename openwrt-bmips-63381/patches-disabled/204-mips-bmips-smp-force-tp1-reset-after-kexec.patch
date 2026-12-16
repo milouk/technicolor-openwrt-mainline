@@ -1,0 +1,26 @@
+From: OpenWrt TG788vac v3 bring-up
+Subject: [PATCH] MIPS: BMIPS: force a TP1 reset edge when SMP-booting after kexec
+
+The TG788 is reached by kexec from the stock kernel, whose kexec stub stops
+and halts TP1 but leaves the BMIPS CMT thread-control (CP0 $22,2) bit 0 set.
+bmips_boot_secondary() then does a plain OR-set of that bit, which is a no-op
+when it is already set, so the halted TP1 is never actually reset and CPU1
+never comes online. Force a reset edge (clear then set) so the second thread
+restarts at the kernel reset vector. Harmless on a cold boot.
+
+--- a/arch/mips/kernel/smp-bmips.c
++++ b/arch/mips/kernel/smp-bmips.c
+@@ -231,8 +231,12 @@
+ 		case CPU_BMIPS4350:
+ 		case CPU_BMIPS4380:
+ 			/* Reset slave TP1 if booting from TP0 */
+-			if (cpu_logical_map(cpu) == 1)
++			if (cpu_logical_map(cpu) == 1) {
++				/* kexec leaves TP1 halted with CMT already enabled; a plain
++				 * OR-set is a no-op and TP1 never restarts - force an edge. */
++				clear_c0_brcm_cmt_ctrl(0x01);
+ 				set_c0_brcm_cmt_ctrl(0x01);
++			}
+ 			break;
+ 		case CPU_BMIPS5000:
+ 			write_c0_brcm_action(ACTION_BOOT_THREAD(cpu));
