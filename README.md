@@ -16,9 +16,14 @@ stops updating them they become locked boxes running a 2.6/3.x vendor kernel on
 the home's internet connection. This project puts a current, auditable kernel on
 them instead of leaving them as e-waste.
 
-<!-- Add the photos and reference them here once they're in docs/img/ -->
-<!-- ![The TG788vac v3 board](docs/img/board.jpg) -->
-<!-- ![OpenWrt running on the box](docs/img/luci-overview.png) -->
+![The TG788vac v3, opened](docs/img/board.jpg)
+
+Running mainline: LuCI reports the board as a Technicolor TG788vac v3 on
+`bmips/bcm63381`, kernel 6.18.60, and `uname -a` over SSH confirms it.
+
+![OpenWrt LuCI status overview on the TG788vac v3](docs/img/luci-overview.png)
+
+![uname -a over SSH: Linux OpenWrt 6.18.60 SMP mips](docs/img/boot-uname.png)
 
 ## How it works
 
